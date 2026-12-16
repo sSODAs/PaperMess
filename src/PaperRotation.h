@@ -1,8 +1,8 @@
 ﻿#pragma once
 
 #include <windows.h>
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 constexpr int PAPER_CANVAS = 400;
@@ -41,17 +41,10 @@ namespace PaperRotation
         double fx = x - x0;
         double fy = y - y0;
 
-        uint32_t p00 = ReadPixel(
-            pixels, width, height, x0, y0);
-
-        uint32_t p10 = ReadPixel(
-            pixels, width, height, x0 + 1, y0);
-
-        uint32_t p01 = ReadPixel(
-            pixels, width, height, x0, y0 + 1);
-
-        uint32_t p11 = ReadPixel(
-            pixels, width, height, x0 + 1, y0 + 1);
+        uint32_t p00 = ReadPixel(pixels, width, height, x0,     y0);
+        uint32_t p10 = ReadPixel(pixels, width, height, x0 + 1, y0);
+        uint32_t p01 = ReadPixel(pixels, width, height, x0,     y0 + 1);
+        uint32_t p11 = ReadPixel(pixels, width, height, x0 + 1, y0 + 1);
 
         double w00 = (1.0 - fx) * (1.0 - fy);
         double w10 = fx * (1.0 - fy);
@@ -60,7 +53,6 @@ namespace PaperRotation
 
         uint32_t result = 0;
 
-        // Interpolate premultiplied BGRA channels.
         for (int shift = 0; shift < 32; shift += 8)
         {
             double value =
@@ -69,9 +61,7 @@ namespace PaperRotation
                 ((p01 >> shift) & 255u) * w01 +
                 ((p11 >> shift) & 255u) * w11;
 
-            result |=
-                static_cast<uint32_t>(value + 0.5)
-                << shift;
+            result |= static_cast<uint32_t>(value + 0.5) << shift;
         }
 
         return result;
@@ -82,18 +72,14 @@ namespace PaperRotation
         int width,
         int height,
         uint32_t* output,
-        double angle)
+        double angle,
+        int canvas)
     {
-        if (width == PAPER_CANVAS &&
-            height == PAPER_CANVAS &&
+        if (width == canvas &&
+            height == canvas &&
             angle == 0.0)
         {
-            std::copy_n(
-                source,
-                PAPER_CANVAS * PAPER_CANVAS,
-                output
-            );
-
+            std::copy_n(source, canvas * canvas, output);
             return;
         }
 
@@ -102,34 +88,21 @@ namespace PaperRotation
 
         const double sourceCX = (width - 1) * 0.5;
         const double sourceCY = (height - 1) * 0.5;
+        const double canvasCenter = (canvas - 1) * 0.5;
 
-        const double canvasCenter =
-            (PAPER_CANVAS - 1) * 0.5;
-
-        for (int y = 0; y < PAPER_CANVAS; ++y)
+        for (int y = 0; y < canvas; ++y)
         {
             double dy = y - canvasCenter;
 
-            for (int x = 0; x < PAPER_CANVAS; ++x)
+            for (int x = 0; x < canvas; ++x)
             {
                 double dx = x - canvasCenter;
 
-                // Inverse rotation:
-                // destination -> source coordinates.
-                double u =
-                    c * dx + s * dy + sourceCX;
+                double u = c * dx + s * dy + sourceCX;
+                double v = -s * dx + c * dy + sourceCY;
 
-                double v =
-                    -s * dx + c * dy + sourceCY;
-
-                output[y * PAPER_CANVAS + x] =
-                    SampleBilinear(
-                        source,
-                        width,
-                        height,
-                        u,
-                        v
-                    );
+                output[y * canvas + x] =
+                    SampleBilinear(source, width, height, u, v);
             }
         }
     }
@@ -140,7 +113,9 @@ namespace PaperRotation
         const uint32_t* source,
         int width,
         int height,
-        double angle)
+        double angle,
+        int canvas = PAPER_CANVAS,
+        POINT* destination = nullptr)
     {
         HDC dc = CreateCompatibleDC(screenDC);
 
@@ -148,12 +123,9 @@ namespace PaperRotation
             return false;
 
         BITMAPINFO info{};
-
-        info.bmiHeader.biSize =
-            sizeof(BITMAPINFOHEADER);
-
-        info.bmiHeader.biWidth = PAPER_CANVAS;
-        info.bmiHeader.biHeight = -PAPER_CANVAS;
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = canvas;
+        info.bmiHeader.biHeight = -canvas;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
@@ -171,15 +143,12 @@ namespace PaperRotation
 
         if (!bitmap || !bits)
         {
-            if (bitmap)
-                DeleteObject(bitmap);
-
+            if (bitmap) DeleteObject(bitmap);
             DeleteDC(dc);
             return false;
         }
 
-        HGDIOBJ oldBitmap =
-            SelectObject(dc, bitmap);
+        HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
 
         if (!oldBitmap || oldBitmap == HGDI_ERROR)
         {
@@ -193,10 +162,11 @@ namespace PaperRotation
             width,
             height,
             static_cast<uint32_t*>(bits),
-            angle
+            angle,
+            canvas
         );
 
-        SIZE size{ PAPER_CANVAS, PAPER_CANVAS };
+        SIZE size{ canvas, canvas };
         POINT origin{ 0, 0 };
 
         BLENDFUNCTION blend{};
@@ -207,7 +177,7 @@ namespace PaperRotation
         BOOL result = UpdateLayeredWindow(
             hwnd,
             screenDC,
-            nullptr,
+            destination,
             &size,
             dc,
             &origin,

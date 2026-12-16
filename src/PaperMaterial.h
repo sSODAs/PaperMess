@@ -66,7 +66,6 @@ namespace PaperMaterial
             static_cast<double>(localY) /
             std::max(1, paperH - 1);
 
-        // Very light top variation, not a strong adhesive strip.
         double topLight =
             1.0 * (1.0 - SmoothStep(0.0, 0.15, v));
 
@@ -141,22 +140,20 @@ namespace PaperMaterial
         int width,
         int height,
         int margin,
-        double angle)
+        double angle,
+        int canvas,
+        POINT* destination)
     {
         if (!hwnd)
             return false;
 
-        constexpr int N = PAPER_CANVAS;
+        const int N = canvas;
 
         std::vector<uint32_t> pixels(N * N, 0u);
 
         const double center = (N - 1) * 0.5;
-
-        const double halfW =
-            (width - margin * 2) * 0.5;
-
-        const double halfH =
-            (height - margin * 2) * 0.5;
+        const double halfW = (width - margin * 2) * 0.5;
+        const double halfH = (height - margin * 2) * 0.5;
 
         const double c = std::cos(angle);
         const double s = std::sin(angle);
@@ -165,25 +162,16 @@ namespace PaperMaterial
         {
             for (int x = 0; x < N; ++x)
             {
-                double dx =
-                    x - center - SHADOW_OFFSET_X;
-
-                double dy =
-                    y - center - SHADOW_OFFSET_Y;
+                double dx = x - center - SHADOW_OFFSET_X;
+                double dy = y - center - SHADOW_OFFSET_Y;
 
                 double u = c * dx + s * dy;
                 double v = -s * dx + c * dy;
 
-                double distance = BoxDistance(
-                    u, v, halfW, halfH
-                );
+                double distance = BoxDistance(u, v, halfW, halfH);
 
                 double shadow =
-                    1.0 - SmoothStep(
-                        0.0,
-                        SHADOW_RADIUS,
-                        distance
-                    );
+                    1.0 - SmoothStep(0.0, SHADOW_RADIUS, distance);
 
                 double depth = std::clamp(
                     (v + halfH) / (2.0 * halfH),
@@ -199,10 +187,7 @@ namespace PaperMaterial
                 uint32_t a =
                     static_cast<uint32_t>(
                         std::lround(
-                            std::clamp(
-                                alpha,
-                                0.0, 1.0
-                            ) * 255.0
+                            std::clamp(alpha, 0.0, 1.0) * 255.0
                         )
                     );
 
@@ -216,7 +201,9 @@ namespace PaperMaterial
             pixels.data(),
             N,
             N,
-            0.0
+            0.0,
+            N,
+            destination
         );
     }
 }

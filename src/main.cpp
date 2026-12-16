@@ -1,6 +1,12 @@
 ﻿#include <windows.h>
+#include <commdlg.h>
+#include <dwmapi.h>
+
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -8,13 +14,14 @@
 #include "resource.h"
 #include "PaperRotation.h"
 #include "PaperMaterial.h"
+#include "PaperFormat.h"
 
 // --------------------------------------------------
 // Configuration
 // --------------------------------------------------
 
-constexpr int WIDTH  = 280;
-constexpr int HEIGHT = 280;
+constexpr int DEFAULT_WIDTH  = 280;
+constexpr int DEFAULT_HEIGHT = 280;
 constexpr int MARGIN = 12;
 
 constexpr int HOTKEY_HIDE = 1;
@@ -22,17 +29,32 @@ constexpr int HOTKEY_PASS = 2;
 constexpr int HOTKEY_EXIT = 3;
 constexpr int HOTKEY_NEW  = 4;
 
-constexpr int MENU_EDIT   = 100;
-constexpr int MENU_NEW    = 101;
-constexpr int MENU_DELETE = 102;
-constexpr int MENU_RESET_ROTATION = 103;
-constexpr int MENU_COLOR  = 200;
-
 constexpr wchar_t NOTE_CLASS[] =
     L"PaperMessNote";
 
 constexpr wchar_t CONTROLLER_CLASS[] =
     L"PaperMessController";
+
+constexpr wchar_t FORMAT_PANEL_CLASS[] =
+    L"PaperMessFormatPanel";
+
+// --------------------------------------------------
+// Format panel control IDs
+// --------------------------------------------------
+
+constexpr int IDC_PANEL_PAPER_COLOR = 2001;
+constexpr int IDC_PANEL_FONT_FAMILY = 2002;
+constexpr int IDC_PANEL_FONT_SIZE   = 2003;
+constexpr int IDC_PANEL_INK_COLOR   = 2004;
+constexpr int IDC_PANEL_H_ALIGN     = 2005;
+constexpr int IDC_PANEL_V_ALIGN     = 2006;
+constexpr int IDC_PANEL_PRESET      = 2007;
+constexpr int IDC_PANEL_WIDTH       = 2008;
+constexpr int IDC_PANEL_HEIGHT      = 2009;
+constexpr int IDC_PANEL_APPLY_SIZE  = 2010;
+constexpr int IDC_PANEL_RESET       = 2011;
+constexpr int IDC_PANEL_DELETE      = 2012;
+constexpr int IDC_PANEL_CLOSE       = 2013;
 
 // --------------------------------------------------
 // Paper palette
@@ -53,7 +75,8 @@ constexpr PaperColor PALETTE[] = {
     { L"White",  0xFFF7F5ED, 0xFFF7F5ED }
 };
 
-constexpr int COLOR_COUNT = 5;
+constexpr int COLOR_COUNT =
+    static_cast<int>(std::size(PALETTE));
 
 // --------------------------------------------------
 // Note model
@@ -72,14 +95,28 @@ struct Note
 
     int colorIndex = 0;
 
+    int width = DEFAULT_WIDTH;
+    int height = DEFAULT_HEIGHT;
+
+    int fontSize = 23;
+    int fontIndex = 0;
+    COLORREF inkColor = RGB(24, 24, 20);
+
+    int horizontalAlign = 0;
+    int verticalAlign = 0;
+
     bool dragging = false;
     bool rotating = false;
+    bool resizing = false;
 
     double angle = 0.0;
     double rotationStart = 0.0;
     double cursorStart = 0.0;
 
     POINT dragOffset{};
+    POINT resizeStart{};
+    int resizeStartWidth = DEFAULT_WIDTH;
+    int resizeStartHeight = DEFAULT_HEIGHT;
 };
 
 HINSTANCE g_instance = nullptr;
@@ -89,7 +126,13 @@ std::vector<std::unique_ptr<Note>> g_notes;
 bool g_hidden = false;
 bool g_clickThrough = false;
 bool g_editing = false;
+
 Note* g_activeEditor = nullptr;
+Note* g_formatTarget = nullptr;
+
+HWND g_formatPanel = nullptr;
+HFONT g_uiFont = nullptr;
+HBRUSH g_panelBrush = nullptr;
 
 constexpr size_t MAX_NOTE_LENGTH = 4096;
 
@@ -100,10 +143,108 @@ constexpr size_t MAX_NOTE_LENGTH = 4096;
 void CreateNote();
 void DeleteNote(Note* note);
 void EditNote(Note& note);
-void ShowNoteMenu(Note& note);
+void ShowFormatPanel(Note& note);
+void EndInlineEdit(Note& note);
+void RenderAndSync(Note& note);
 
 // --------------------------------------------------
-// Rendering
+// Utility
+// --------------------------------------------------
+
+bool IsLiveNote(Note* note)
+{
+    for (const auto& item : g_notes)
+    {
+        if (item.get() == note)
+            return true;
+    }
+
+    return false;
+}
+
+void ApplyModernCorner(HWND hwnd)
+{
+    const DWORD preference = 2; // DWMWCP_ROUND
+
+    DwmSetWindowAttribute(
+        hwnd,
+        33, // DWMWA_WINDOW_CORNER_PREFERENCE
+        &preference,
+        sizeof(preference)
+    );
+}
+
+void EnsureUIFont()
+{
+    if (g_uiFont)
+        return;
+
+    g_uiFont = CreateFontW(
+        -18, 0, 0, 0,
+        FW_NORMAL,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH,
+        L"Segoe UI"
+    );
+}
+
+void SetChildFont(HWND hwnd)
+{
+    EnsureUIFont();
+
+    if (g_uiFont)
+    {
+        SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            reinterpret_cast<WPARAM>(g_uiFont),
+            TRUE
+        );
+    }
+}
+
+int CanvasFor(const Note& note)
+{
+    double diagonal = std::hypot(
+        static_cast<double>(note.width),
+        static_cast<double>(note.height)
+    );
+
+    int canvas =
+        static_cast<int>(std::ceil(diagonal + 48.0));
+
+    canvas = std::max(PAPER_CANVAS, canvas);
+
+    if (canvas & 1)
+        ++canvas;
+
+    return canvas;
+}
+
+void ClampNoteSize(Note& note)
+{
+    note.width = std::clamp(
+        note.width,
+        PaperFormat::MIN_SIZE,
+        PaperFormat::MAX_SIZE
+    );
+
+    note.height = std::clamp(
+        note.height,
+        PaperFormat::MIN_SIZE,
+        PaperFormat::MAX_SIZE
+    );
+
+    if (note.width & 1)  ++note.width;
+    if (note.height & 1) ++note.height;
+}
+
+// --------------------------------------------------
+// Shadow sync
 // --------------------------------------------------
 
 void SyncShadow(Note& note)
@@ -123,7 +264,6 @@ void SyncShadow(Note& note)
     if (!GetWindowRect(note.hwnd, &bounds))
         return;
 
-    // Keep the shadow directly behind its paper.
     SetWindowPos(
         note.shadow,
         note.hwnd,
@@ -137,8 +277,28 @@ void SyncShadow(Note& note)
     );
 }
 
+// --------------------------------------------------
+// Rendering
+// --------------------------------------------------
+
 bool RenderNote(Note& note)
 {
+    ClampNoteSize(note);
+
+    const int width = note.width;
+    const int height = note.height;
+    const int canvas = CanvasFor(note);
+
+    RECT bounds{};
+
+    if (!GetWindowRect(note.hwnd, &bounds))
+        return false;
+
+    POINT destination{
+        (bounds.left + bounds.right - canvas) / 2,
+        (bounds.top + bounds.bottom - canvas) / 2
+    };
+
     HDC screenDC = GetDC(nullptr);
 
     if (!screenDC)
@@ -153,12 +313,9 @@ bool RenderNote(Note& note)
     }
 
     BITMAPINFO info{};
-
-    info.bmiHeader.biSize =
-        sizeof(BITMAPINFOHEADER);
-
-    info.bmiHeader.biWidth = WIDTH;
-    info.bmiHeader.biHeight = -HEIGHT;
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
@@ -176,12 +333,9 @@ bool RenderNote(Note& note)
 
     if (!bitmap || !bits)
     {
-        if (bitmap)
-            DeleteObject(bitmap);
-
+        if (bitmap) DeleteObject(bitmap);
         DeleteDC(memoryDC);
         ReleaseDC(nullptr, screenDC);
-
         return false;
     }
 
@@ -194,36 +348,32 @@ bool RenderNote(Note& note)
     const PaperColor& paper =
         PALETTE[note.colorIndex];
 
-    // Draw the paper and transparent margin.
-
-    for (int y = 0; y < HEIGHT; ++y)
+    for (int y = 0; y < height; ++y)
     {
-        for (int x = 0; x < WIDTH; ++x)
+        for (int x = 0; x < width; ++x)
         {
-            pixels[y * WIDTH + x] =
+            pixels[y * width + x] =
                 PaperMaterial::SurfacePixel(
                     paper.body,
                     x,
                     y,
-                    WIDTH,
-                    HEIGHT,
+                    width,
+                    height,
                     MARGIN
                 );
         }
     }
 
-    // Render note content.
-
     HFONT font = CreateFontW(
-        -23, 0, 0, 0,
+        -note.fontSize, 0, 0, 0,
         FW_SEMIBOLD,
         FALSE, FALSE, FALSE,
         DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY,
+        CLEARTYPE_QUALITY,
         DEFAULT_PITCH,
-        L"Segoe Print"
+        PaperFormat::FONTS[note.fontIndex]
     );
 
     HGDIOBJ oldFont = nullptr;
@@ -232,13 +382,13 @@ bool RenderNote(Note& note)
         oldFont = SelectObject(memoryDC, font);
 
     SetBkMode(memoryDC, TRANSPARENT);
-    SetTextColor(memoryDC, RGB(24, 24, 20));
+    SetTextColor(memoryDC, note.inkColor);
 
     RECT textRect{
         MARGIN + 18,
         MARGIN + 22,
-        WIDTH - MARGIN - 18,
-        HEIGHT - MARGIN - 18
+        width - MARGIN - 18,
+        height - MARGIN - 18
     };
 
     std::wstring displayText = note.text;
@@ -256,29 +406,51 @@ bool RenderNote(Note& note)
         }
     }
 
+    UINT textFlags =
+        PaperFormat::H_FLAGS[note.horizontalAlign] |
+        DT_TOP |
+        DT_WORDBREAK |
+        DT_EDITCONTROL |
+        DT_NOPREFIX;
+
+    RECT measured = textRect;
+
+    DrawTextW(
+        memoryDC,
+        displayText.c_str(),
+        -1,
+        &measured,
+        textFlags | DT_CALCRECT
+    );
+
+    int textHeight = measured.bottom - measured.top;
+    int freeHeight = std::max(
+        0L,
+        textRect.bottom - textRect.top - textHeight
+    );
+
+    if (note.verticalAlign == 1)
+        textRect.top += freeHeight / 2;
+    else if (note.verticalAlign == 2)
+        textRect.top += freeHeight;
+
     DrawTextW(
         memoryDC,
         displayText.c_str(),
         -1,
         &textRect,
-        DT_LEFT |
-        DT_TOP |
-        DT_WORDBREAK |
-        DT_EDITCONTROL |
-        DT_NOPREFIX
+        textFlags
     );
 
     GdiFlush();
 
-    // Restore alpha after GDI rendering.
-
     for (int y = MARGIN;
-         y < HEIGHT - MARGIN; ++y)
+         y < height - MARGIN; ++y)
     {
         for (int x = MARGIN;
-             x < WIDTH - MARGIN; ++x)
+             x < width - MARGIN; ++x)
         {
-            pixels[y * WIDTH + x] |= 0xFF000000;
+            pixels[y * width + x] |= 0xFF000000;
         }
     }
 
@@ -286,9 +458,11 @@ bool RenderNote(Note& note)
         note.hwnd,
         screenDC,
         pixels,
-        WIDTH,
-        HEIGHT,
-        note.angle
+        width,
+        height,
+        note.angle,
+        canvas,
+        &destination
     );
 
     if (result)
@@ -297,18 +471,13 @@ bool RenderNote(Note& note)
             PaperMaterial::RenderShadow(
                 note.shadow,
                 screenDC,
-                WIDTH,
-                HEIGHT,
+                width,
+                height,
                 MARGIN,
-                note.angle
+                note.angle,
+                canvas,
+                &destination
             );
-
-        if (!note.shadowReady)
-        {
-            OutputDebugStringW(
-                L"PaperMess: Shadow rendering failed.\n"
-            );
-        }
 
         SyncShadow(note);
     }
@@ -327,6 +496,11 @@ bool RenderNote(Note& note)
     return result != FALSE;
 }
 
+void RenderAndSync(Note& note)
+{
+    RenderNote(note);
+}
+
 // --------------------------------------------------
 // Window stacking
 // --------------------------------------------------
@@ -341,10 +515,12 @@ void BringNoteToFront(Note& note)
         SWP_NOSIZE |
         SWP_NOACTIVATE
     );
+
+    SyncShadow(note);
 }
 
 // --------------------------------------------------
-// Text editor
+// Inline text editing
 // --------------------------------------------------
 
 void EndInlineEdit(Note& note)
@@ -358,12 +534,12 @@ void EndInlineEdit(Note& note)
     if (g_activeEditor == &note)
         g_activeEditor = nullptr;
 
-    RenderNote(note);
+    RenderAndSync(note);
 }
 
 void EditNote(Note& note)
 {
-    if (g_editing || g_clickThrough)
+    if (g_clickThrough)
         return;
 
     if (g_activeEditor &&
@@ -377,15 +553,11 @@ void EditNote(Note& note)
     SetForegroundWindow(note.hwnd);
     SetFocus(note.hwnd);
 
-    if (GetFocus() != note.hwnd)
-        return;
-
     g_activeEditor = &note;
-
     note.editing = true;
     note.selectAll = false;
 
-    RenderNote(note);
+    RenderAndSync(note);
 }
 
 void InsertNoteText(
@@ -412,13 +584,15 @@ void InsertNoteText(
     {
         wchar_t last = input.back();
 
-        if (last >= 0xD800 && last <= 0xDBFF)
+        if (last >= 0xD800 &&
+            last <= 0xDBFF)
+        {
             input.pop_back();
+        }
     }
 
     note.text += input;
-
-    RenderNote(note);
+    RenderAndSync(note);
 }
 
 void DeleteLastCharacter(Note& note)
@@ -433,7 +607,6 @@ void DeleteLastCharacter(Note& note)
         wchar_t last = note.text.back();
         note.text.pop_back();
 
-        // Keep UTF-16 surrogate pairs together.
         if (last >= 0xDC00 &&
             last <= 0xDFFF &&
             !note.text.empty())
@@ -448,7 +621,7 @@ void DeleteLastCharacter(Note& note)
         }
     }
 
-    RenderNote(note);
+    RenderAndSync(note);
 }
 
 void PasteNoteText(Note& note)
@@ -457,7 +630,6 @@ void PasteNoteText(Note& note)
         return;
 
     std::wstring value;
-
     HANDLE handle =
         GetClipboardData(CF_UNICODETEXT);
 
@@ -507,131 +679,704 @@ void PasteNoteText(Note& note)
     }
 
     CloseClipboard();
-
     InsertNoteText(note, value);
 }
+
 // --------------------------------------------------
-// Context menu
+// Format panel helpers
 // --------------------------------------------------
 
-void ShowNoteMenu(Note& note)
+void SetNoteSize(Note& note, int width, int height)
 {
-    if (g_editing)
-        return;
+    int oldWidth = note.width;
+    int oldHeight = note.height;
 
-    BringNoteToFront(note);
+    note.width = width;
+    note.height = height;
+    ClampNoteSize(note);
 
-    HMENU menu = CreatePopupMenu();
-    HMENU colors = CreatePopupMenu();
-
-    if (!menu || !colors)
+    if (!RenderNote(note))
     {
-        if (menu) DestroyMenu(menu);
-        if (colors) DestroyMenu(colors);
-        return;
+        note.width = oldWidth;
+        note.height = oldHeight;
+        RenderNote(note);
     }
+}
 
-    AppendMenuW(
-        menu, MF_STRING,
-        MENU_EDIT, L"Edit note"
-    );
+void ResetNoteFormatting(Note& note)
+{
+    note.fontSize = 23;
+    note.fontIndex = 0;
+    note.inkColor = RGB(24, 24, 20);
+    note.horizontalAlign = 0;
+    note.verticalAlign = 0;
+    SetNoteSize(note, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+}
 
-    AppendMenuW(
-        menu, MF_STRING,
-        MENU_NEW, L"New note"
-    );
-
-    for (int i = 0; i < COLOR_COUNT; ++i)
+void FillComboStrings(HWND combo, const wchar_t* const* values, int count)
+{
+    for (int i = 0; i < count; ++i)
     {
-        UINT flags = MF_STRING;
-
-        if (i == note.colorIndex)
-            flags |= MF_CHECKED;
-
-        AppendMenuW(
-            colors,
-            flags,
-            MENU_COLOR + i,
-            PALETTE[i].name
+        SendMessageW(
+            combo,
+            CB_ADDSTRING,
+            0,
+            reinterpret_cast<LPARAM>(values[i])
         );
     }
+}
 
-    AppendMenuW(
-        menu,
-        MF_POPUP,
-        reinterpret_cast<UINT_PTR>(colors),
-        L"Paper color"
+void FillIntegerCombo(HWND combo, const int* values, int count)
+{
+    for (int i = 0; i < count; ++i)
+    {
+        std::wstring text =
+            std::to_wstring(values[i]) + L" px";
+
+        SendMessageW(
+            combo,
+            CB_ADDSTRING,
+            0,
+            reinterpret_cast<LPARAM>(text.c_str())
+        );
+    }
+}
+
+void FillPresetCombo(HWND combo)
+{
+    for (const auto& preset : PaperFormat::PRESETS)
+    {
+        SendMessageW(
+            combo,
+            CB_ADDSTRING,
+            0,
+            reinterpret_cast<LPARAM>(preset.name)
+        );
+    }
+}
+
+void UpdateFormatPanelFromNote(const Note& note)
+{
+    if (!g_formatPanel)
+        return;
+
+    SetDlgItemInt(
+        g_formatPanel,
+        IDC_PANEL_WIDTH,
+        note.width,
+        FALSE
     );
 
-    AppendMenuW(
-        menu, MF_STRING,
-        MENU_RESET_ROTATION, L"Reset rotation"
+    SetDlgItemInt(
+        g_formatPanel,
+        IDC_PANEL_HEIGHT,
+        note.height,
+        FALSE
     );
 
-    AppendMenuW(
-        menu, MF_SEPARATOR, 0, nullptr
+    SendDlgItemMessageW(
+        g_formatPanel,
+        IDC_PANEL_PAPER_COLOR,
+        CB_SETCURSEL,
+        note.colorIndex,
+        0
     );
 
-    AppendMenuW(
-        menu, MF_STRING,
-        MENU_DELETE, L"Delete note"
+    SendDlgItemMessageW(
+        g_formatPanel,
+        IDC_PANEL_FONT_FAMILY,
+        CB_SETCURSEL,
+        note.fontIndex,
+        0
     );
 
-    POINT cursor{};
-    GetCursorPos(&cursor);
+    int sizeIndex = 0;
 
-    SetForegroundWindow(note.hwnd);
+    for (int i = 0;
+         i < static_cast<int>(std::size(PaperFormat::FONT_SIZES));
+         ++i)
+    {
+        if (PaperFormat::FONT_SIZES[i] ==
+            note.fontSize)
+        {
+            sizeIndex = i;
+            break;
+        }
+    }
 
-    // Block global operations while the menu is open.
+    SendDlgItemMessageW(
+        g_formatPanel,
+        IDC_PANEL_FONT_SIZE,
+        CB_SETCURSEL,
+        sizeIndex,
+        0
+    );
+
+    SendDlgItemMessageW(
+        g_formatPanel,
+        IDC_PANEL_H_ALIGN,
+        CB_SETCURSEL,
+        note.horizontalAlign,
+        0
+    );
+
+    SendDlgItemMessageW(
+        g_formatPanel,
+        IDC_PANEL_V_ALIGN,
+        CB_SETCURSEL,
+        note.verticalAlign,
+        0
+    );
+
+    int presetIndex = -1;
+
+    for (int i = 0;
+         i < static_cast<int>(std::size(PaperFormat::PRESETS));
+         ++i)
+    {
+        if (PaperFormat::PRESETS[i].width ==
+                note.width &&
+            PaperFormat::PRESETS[i].height ==
+                note.height)
+        {
+            presetIndex = i;
+            break;
+        }
+    }
+
+    SendDlgItemMessageW(
+        g_formatPanel,
+        IDC_PANEL_PRESET,
+        CB_SETCURSEL,
+        presetIndex,
+        0
+    );
+}
+
+void HideFormatPanel()
+{
+    if (g_formatPanel)
+        ShowWindow(g_formatPanel, SW_HIDE);
+
+    g_formatTarget = nullptr;
+}
+
+void ChooseInkColor(Note& note)
+{
+    static COLORREF customColors[16]{};
+
+    CHOOSECOLORW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = g_formatPanel;
+    dialog.rgbResult = note.inkColor;
+    dialog.lpCustColors = customColors;
+    dialog.Flags = CC_RGBINIT | CC_FULLOPEN;
+
     g_editing = true;
+    BOOL accepted = ChooseColorW(&dialog);
+    g_editing = false;
 
-    UINT command = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD |
-        TPM_NONOTIFY |
-        TPM_RIGHTBUTTON,
-        cursor.x,
-        cursor.y,
+    if (accepted)
+    {
+        note.inkColor = dialog.rgbResult;
+        RenderAndSync(note);
+        UpdateFormatPanelFromNote(note);
+    }
+}
+
+bool EnsureFormatPanel();
+
+void ShowFormatPanel(Note& note)
+{
+    if (g_activeEditor)
+        EndInlineEdit(*g_activeEditor);
+
+    if (!EnsureFormatPanel())
+    {
+        MessageBoxW(
+            nullptr,
+            L"Unable to create format panel.",
+            L"PaperMess",
+            MB_OK | MB_ICONERROR
+        );
+        return;
+    }
+
+    g_formatTarget = &note;
+
+    BringNoteToFront(note);
+    UpdateFormatPanelFromNote(note);
+
+    RECT noteBounds{};
+    GetWindowRect(note.hwnd, &noteBounds);
+
+    RECT work{};
+    SystemParametersInfoW(
+        SPI_GETWORKAREA,
         0,
-        note.hwnd,
+        &work,
+        0
+    );
+
+    constexpr int PANEL_W = 320;
+    constexpr int PANEL_H = 430;
+
+    int x = noteBounds.right + 12;
+    int y = noteBounds.top;
+
+    if (x + PANEL_W > work.right)
+        x = std::max(work.left, noteBounds.left - PANEL_W - 12);
+
+    if (y + PANEL_H > work.bottom)
+        y = std::max(work.top, work.bottom - PANEL_H);
+
+    SetWindowPos(
+        g_formatPanel,
+        HWND_TOPMOST,
+        x, y,
+        PANEL_W, PANEL_H,
+        SWP_SHOWWINDOW
+    );
+
+    SetForegroundWindow(g_formatPanel);
+}
+
+// --------------------------------------------------
+// Format panel window
+// --------------------------------------------------
+
+void CreateLabel(HWND parent, int x, int y, int w, int h, const wchar_t* text)
+{
+    HWND control = CreateWindowExW(
+        0,
+        L"STATIC",
+        text,
+        WS_CHILD | WS_VISIBLE,
+        x, y, w, h,
+        parent,
+        nullptr,
+        g_instance,
         nullptr
     );
 
-    g_editing = false;
+    SetChildFont(control);
+}
 
-    DestroyMenu(menu);
+HWND CreateCombo(HWND parent, int id, int x, int y, int w, int h)
+{
+    HWND control = CreateWindowExW(
+        0,
+        L"COMBOBOX",
+        nullptr,
+        WS_CHILD | WS_VISIBLE |
+        WS_TABSTOP |
+        CBS_DROPDOWNLIST |
+        WS_VSCROLL,
+        x, y, w, h,
+        parent,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        g_instance,
+        nullptr
+    );
 
-    PostMessageW(note.hwnd, WM_NULL, 0, 0);
+    SetChildFont(control);
+    return control;
+}
 
-    if (command == MENU_EDIT)
-    {
-        EditNote(note);
-    }
-    else if (command == MENU_NEW)
-    {
-        CreateNote();
-    }
-    else if (command == MENU_RESET_ROTATION)
-    {
-        double previous = note.angle;
-        note.angle = 0.0;
+HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h)
+{
+    HWND control = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        L"EDIT",
+        L"",
+        WS_CHILD | WS_VISIBLE |
+        WS_TABSTOP |
+        ES_AUTOHSCROLL |
+        ES_NUMBER,
+        x, y, w, h,
+        parent,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        g_instance,
+        nullptr
+    );
 
-        if (!RenderNote(note))
-            note.angle = previous;
-    }
-    else if (command == MENU_DELETE)
-    {
-        DeleteNote(&note);
-    }
-    else if (
-        command >= MENU_COLOR &&
-        command < MENU_COLOR + COLOR_COUNT)
-    {
-        note.colorIndex =
-            command - MENU_COLOR;
+    SetChildFont(control);
+    return control;
+}
 
-        RenderNote(note);
+HWND CreateButton(HWND parent, int id, int x, int y, int w, int h, const wchar_t* text)
+{
+    HWND control = CreateWindowExW(
+        0,
+        L"BUTTON",
+        text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        x, y, w, h,
+        parent,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        g_instance,
+        nullptr
+    );
+
+    SetChildFont(control);
+    return control;
+}
+
+LRESULT CALLBACK FormatPanelProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam)
+{
+    switch (message)
+    {
+        case WM_CREATE:
+        {
+            if (!g_panelBrush)
+            {
+                g_panelBrush =
+                    CreateSolidBrush(
+                        RGB(246, 247, 250)
+                    );
+            }
+
+            ApplyModernCorner(hwnd);
+
+            CreateLabel(hwnd, 16, 16, 120, 20, L"Paper color");
+            HWND paperColor = CreateCombo(hwnd, IDC_PANEL_PAPER_COLOR, 16, 38, 288, 180);
+            FillComboStrings(paperColor, reinterpret_cast<const wchar_t* const*>(&PALETTE[0].name), 0);
+
+            for (const auto& paper : PALETTE)
+            {
+                SendMessageW(
+                    paperColor,
+                    CB_ADDSTRING,
+                    0,
+                    reinterpret_cast<LPARAM>(paper.name)
+                );
+            }
+
+            CreateLabel(hwnd, 16, 74, 120, 20, L"Font family");
+            HWND fontFamily = CreateCombo(hwnd, IDC_PANEL_FONT_FAMILY, 16, 96, 180, 180);
+            FillComboStrings(
+                fontFamily,
+                PaperFormat::FONTS,
+                static_cast<int>(std::size(PaperFormat::FONTS))
+            );
+
+            CreateLabel(hwnd, 212, 74, 92, 20, L"Font size");
+            HWND fontSize = CreateCombo(hwnd, IDC_PANEL_FONT_SIZE, 212, 96, 92, 180);
+            FillIntegerCombo(
+                fontSize,
+                PaperFormat::FONT_SIZES,
+                static_cast<int>(std::size(PaperFormat::FONT_SIZES))
+            );
+
+            CreateLabel(hwnd, 16, 132, 120, 20, L"Text color");
+            CreateButton(hwnd, IDC_PANEL_INK_COLOR, 16, 154, 288, 28, L"Choose ink color...");
+
+            CreateLabel(hwnd, 16, 192, 132, 20, L"Horizontal align");
+            HWND hAlign = CreateCombo(hwnd, IDC_PANEL_H_ALIGN, 16, 214, 132, 180);
+            FillComboStrings(hAlign, PaperFormat::H_ALIGN, 3);
+
+            CreateLabel(hwnd, 172, 192, 132, 20, L"Vertical align");
+            HWND vAlign = CreateCombo(hwnd, IDC_PANEL_V_ALIGN, 172, 214, 132, 180);
+            FillComboStrings(vAlign, PaperFormat::V_ALIGN, 3);
+
+            CreateLabel(hwnd, 16, 250, 120, 20, L"Paper preset");
+            HWND preset = CreateCombo(hwnd, IDC_PANEL_PRESET, 16, 272, 288, 180);
+            FillPresetCombo(preset);
+
+            CreateLabel(hwnd, 16, 308, 90, 20, L"Width");
+            CreateLabel(hwnd, 140, 308, 90, 20, L"Height");
+
+            CreateEdit(hwnd, IDC_PANEL_WIDTH, 16, 330, 108, 24);
+            CreateEdit(hwnd, IDC_PANEL_HEIGHT, 140, 330, 108, 24);
+            CreateButton(hwnd, IDC_PANEL_APPLY_SIZE, 260, 330, 44, 24, L"Set");
+
+            CreateLabel(hwnd, 16, 362, 220, 18, L"Tip: Ctrl + Drag = resize");
+
+            CreateButton(hwnd, IDC_PANEL_RESET, 16, 386, 88, 28, L"Reset");
+            CreateButton(hwnd, IDC_PANEL_DELETE, 112, 386, 88, 28, L"Delete");
+            CreateButton(hwnd, IDC_PANEL_CLOSE, 208, 386, 96, 28, L"Close");
+
+            return 0;
+        }
+
+        case WM_COMMAND:
+        {
+            if (!g_formatTarget ||
+                !IsLiveNote(g_formatTarget))
+            {
+                g_formatTarget = nullptr;
+                break;
+            }
+
+            Note& note = *g_formatTarget;
+
+            int id = LOWORD(wParam);
+            int code = HIWORD(wParam);
+
+            if (code == CBN_SELCHANGE)
+            {
+                if (id == IDC_PANEL_PAPER_COLOR)
+                {
+                    note.colorIndex =
+                        static_cast<int>(
+                            SendDlgItemMessageW(
+                                hwnd,
+                                IDC_PANEL_PAPER_COLOR,
+                                CB_GETCURSEL,
+                                0,
+                                0
+                            )
+                        );
+
+                    RenderAndSync(note);
+                }
+                else if (id == IDC_PANEL_FONT_FAMILY)
+                {
+                    note.fontIndex =
+                        static_cast<int>(
+                            SendDlgItemMessageW(
+                                hwnd,
+                                IDC_PANEL_FONT_FAMILY,
+                                CB_GETCURSEL,
+                                0,
+                                0
+                            )
+                        );
+
+                    RenderAndSync(note);
+                }
+                else if (id == IDC_PANEL_FONT_SIZE)
+                {
+                    int index =
+                        static_cast<int>(
+                            SendDlgItemMessageW(
+                                hwnd,
+                                IDC_PANEL_FONT_SIZE,
+                                CB_GETCURSEL,
+                                0,
+                                0
+                            )
+                        );
+
+                    if (index >= 0 &&
+                        index < static_cast<int>(std::size(PaperFormat::FONT_SIZES)))
+                    {
+                        note.fontSize =
+                            PaperFormat::FONT_SIZES[index];
+
+                        RenderAndSync(note);
+                    }
+                }
+                else if (id == IDC_PANEL_H_ALIGN)
+                {
+                    note.horizontalAlign =
+                        static_cast<int>(
+                            SendDlgItemMessageW(
+                                hwnd,
+                                IDC_PANEL_H_ALIGN,
+                                CB_GETCURSEL,
+                                0,
+                                0
+                            )
+                        );
+
+                    RenderAndSync(note);
+                }
+                else if (id == IDC_PANEL_V_ALIGN)
+                {
+                    note.verticalAlign =
+                        static_cast<int>(
+                            SendDlgItemMessageW(
+                                hwnd,
+                                IDC_PANEL_V_ALIGN,
+                                CB_GETCURSEL,
+                                0,
+                                0
+                            )
+                        );
+
+                    RenderAndSync(note);
+                }
+                else if (id == IDC_PANEL_PRESET)
+                {
+                    int index =
+                        static_cast<int>(
+                            SendDlgItemMessageW(
+                                hwnd,
+                                IDC_PANEL_PRESET,
+                                CB_GETCURSEL,
+                                0,
+                                0
+                            )
+                        );
+
+                    if (index >= 0 &&
+                        index < static_cast<int>(std::size(PaperFormat::PRESETS)))
+                    {
+                        const auto& preset =
+                            PaperFormat::PRESETS[index];
+
+                        SetNoteSize(
+                            note,
+                            preset.width,
+                            preset.height
+                        );
+
+                        UpdateFormatPanelFromNote(note);
+                    }
+                }
+
+                return 0;
+            }
+
+            if (code == BN_CLICKED)
+            {
+                switch (id)
+                {
+                    case IDC_PANEL_INK_COLOR:
+                        ChooseInkColor(note);
+                        return 0;
+
+                    case IDC_PANEL_APPLY_SIZE:
+                    {
+                        BOOL okW = FALSE;
+                        BOOL okH = FALSE;
+
+                        UINT width = GetDlgItemInt(
+                            hwnd,
+                            IDC_PANEL_WIDTH,
+                            &okW,
+                            FALSE
+                        );
+
+                        UINT height = GetDlgItemInt(
+                            hwnd,
+                            IDC_PANEL_HEIGHT,
+                            &okH,
+                            FALSE
+                        );
+
+                        if (okW && okH)
+                        {
+                            SetNoteSize(
+                                note,
+                                static_cast<int>(width),
+                                static_cast<int>(height)
+                            );
+
+                            UpdateFormatPanelFromNote(note);
+                        }
+
+                        return 0;
+                    }
+
+                    case IDC_PANEL_RESET:
+                        ResetNoteFormatting(note);
+                        UpdateFormatPanelFromNote(note);
+                        return 0;
+
+                    case IDC_PANEL_DELETE:
+                        DeleteNote(&note);
+                        HideFormatPanel();
+                        return 0;
+
+                    case IDC_PANEL_CLOSE:
+                        HideFormatPanel();
+                        return 0;
+                }
+            }
+
+            break;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(45, 48, 56));
+            return reinterpret_cast<INT_PTR>(g_panelBrush);
+        }
+
+        case WM_ERASEBKGND:
+        {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            FillRect(
+                reinterpret_cast<HDC>(wParam),
+                &rc,
+                g_panelBrush
+            );
+
+            return 1;
+        }
+
+        case WM_PAINT:
+        {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            FillRect(dc, &rc, g_panelBrush);
+
+            HPEN pen = CreatePen(
+                PS_SOLID,
+                1,
+                RGB(220, 224, 230)
+            );
+
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBrush =
+                SelectObject(dc, GetStockObject(NULL_BRUSH));
+
+            Rectangle(dc, 0, 0, rc.right, rc.bottom);
+
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_CLOSE:
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
     }
+
+    return DefWindowProcW(
+        hwnd,
+        message,
+        wParam,
+        lParam
+    );
+}
+
+bool EnsureFormatPanel()
+{
+    if (g_formatPanel)
+        return true;
+
+    g_formatPanel = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        FORMAT_PANEL_CLASS,
+        L"PaperMess Format",
+        WS_POPUP,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        320, 430,
+        nullptr,
+        nullptr,
+        g_instance,
+        nullptr
+    );
+
+    return g_formatPanel != nullptr;
 }
 
 // --------------------------------------------------
@@ -647,14 +1392,10 @@ LRESULT CALLBACK NoteProc(
     if (message == WM_NCCREATE)
     {
         auto* create =
-            reinterpret_cast<CREATESTRUCTW*>(
-                lParam
-            );
+            reinterpret_cast<CREATESTRUCTW*>(lParam);
 
         auto* note =
-            static_cast<Note*>(
-                create->lpCreateParams
-            );
+            static_cast<Note*>(create->lpCreateParams);
 
         SetWindowLongPtrW(
             hwnd,
@@ -665,10 +1406,7 @@ LRESULT CALLBACK NoteProc(
 
     auto* note =
         reinterpret_cast<Note*>(
-            GetWindowLongPtrW(
-                hwnd,
-                GWLP_USERDATA
-            )
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA)
         );
 
     if (!note)
@@ -682,9 +1420,6 @@ LRESULT CALLBACK NoteProc(
     {
         case WM_LBUTTONDOWN:
         {
-            if (g_editing)
-                return 0;
-
             if (note->editing)
                 return 0;
 
@@ -704,6 +1439,18 @@ LRESULT CALLBACK NoteProc(
 
             note->dragOffset.y =
                 cursor.y - window.top;
+
+            if (wParam & MK_CONTROL)
+            {
+                note->resizing = true;
+                note->dragging = false;
+                note->rotating = false;
+                note->resizeStart = cursor;
+                note->resizeStartWidth = note->width;
+                note->resizeStartHeight = note->height;
+                SetCapture(hwnd);
+                return 0;
+            }
 
             note->rotating = (wParam & MK_SHIFT) != 0;
             note->dragging = !note->rotating;
@@ -726,18 +1473,52 @@ LRESULT CALLBACK NoteProc(
                 }
 
                 note->rotationStart = note->angle;
-
-                note->cursorStart =
-                    std::atan2(dy, dx);
+                note->cursorStart = std::atan2(dy, dx);
             }
 
             SetCapture(hwnd);
-
             return 0;
         }
 
         case WM_MOUSEMOVE:
         {
+            if (note->resizing)
+            {
+                POINT cursor{};
+                GetCursorPos(&cursor);
+
+                double dx =
+                    cursor.x - note->resizeStart.x;
+
+                double dy =
+                    cursor.y - note->resizeStart.y;
+
+                double c = std::cos(note->angle);
+                double s = std::sin(note->angle);
+
+                double localX = c * dx + s * dy;
+                double localY = -s * dx + c * dy;
+
+                int width =
+                    note->resizeStartWidth +
+                    static_cast<int>(
+                        std::lround(localX * 2.0)
+                    );
+
+                int height =
+                    note->resizeStartHeight +
+                    static_cast<int>(
+                        std::lround(localY * 2.0)
+                    );
+
+                SetNoteSize(*note, width, height);
+
+                if (g_formatTarget == note)
+                    UpdateFormatPanelFromNote(*note);
+
+                return 0;
+            }
+
             if (note->rotating)
             {
                 POINT cursor{};
@@ -796,8 +1577,7 @@ LRESULT CALLBACK NoteProc(
                     cursor.x - note->dragOffset.x,
                     cursor.y - note->dragOffset.y,
                     0, 0,
-                    SWP_NOSIZE |
-                    SWP_NOACTIVATE
+                    SWP_NOSIZE | SWP_NOACTIVATE
                 );
             }
 
@@ -808,6 +1588,7 @@ LRESULT CALLBACK NoteProc(
         {
             note->dragging = false;
             note->rotating = false;
+            note->resizing = false;
 
             if (GetCapture() == hwnd)
                 ReleaseCapture();
@@ -819,11 +1600,12 @@ LRESULT CALLBACK NoteProc(
         {
             note->dragging = false;
             note->rotating = false;
+            note->resizing = false;
 
             if (GetCapture() == hwnd)
                 ReleaseCapture();
 
-            if (!(wParam & MK_SHIFT))
+            if (!(wParam & (MK_SHIFT | MK_CONTROL)))
                 EditNote(*note);
 
             return 0;
@@ -832,6 +1614,7 @@ LRESULT CALLBACK NoteProc(
         case WM_CAPTURECHANGED:
             note->dragging = false;
             note->rotating = false;
+            note->resizing = false;
             return 0;
 
         case WM_KEYDOWN:
@@ -854,7 +1637,7 @@ LRESULT CALLBACK NoteProc(
             if (ctrl && !alt && wParam == 'A')
             {
                 note->selectAll = true;
-                RenderNote(*note);
+                RenderAndSync(*note);
                 return 0;
             }
 
@@ -917,16 +1700,11 @@ LRESULT CALLBACK NoteProc(
             return 0;
 
         case WM_CONTEXTMENU:
-            if (note->editing)
-                EndInlineEdit(*note);
-
-            ShowNoteMenu(*note);
+            ShowFormatPanel(*note);
             return 0;
 
         case WM_CLOSE:
-            if (!g_editing)
-                DeleteNote(note);
-
+            DeleteNote(note);
             return 0;
 
         case WM_WINDOWPOSCHANGED:
@@ -937,6 +1715,9 @@ LRESULT CALLBACK NoteProc(
             if (g_activeEditor == note)
                 g_activeEditor = nullptr;
 
+            if (g_formatTarget == note)
+                g_formatTarget = nullptr;
+
             note->editing = false;
             note->selectAll = false;
 
@@ -945,7 +1726,6 @@ LRESULT CALLBACK NoteProc(
                 HWND shadow = note->shadow;
                 note->shadow = nullptr;
                 note->shadowReady = false;
-
                 DestroyWindow(shadow);
             }
 
@@ -974,11 +1754,7 @@ void CreateNote()
     auto note = std::make_unique<Note>();
 
     note->colorIndex =
-        static_cast<int>(
-            g_notes.size() % COLOR_COUNT
-        );
-
-    // New notes start with blank paper.
+        static_cast<int>(g_notes.size() % COLOR_COUNT);
 
     POINT position{};
     GetCursorPos(&position);
@@ -986,55 +1762,20 @@ void CreateNote()
     position.x += 20;
     position.y += 20;
 
-    HMONITOR monitor = MonitorFromPoint(
-        position,
-        MONITOR_DEFAULTTONEAREST
-    );
-
-    MONITORINFO monitorInfo{};
-    monitorInfo.cbSize = sizeof(MONITORINFO);
-
-    if (GetMonitorInfoW(
-        monitor, &monitorInfo))
-    {
-        RECT work = monitorInfo.rcWork;
-
-        position.x = std::clamp(
-            position.x,
-            work.left,
-            std::max(
-                work.left,
-                work.right - WIDTH
-            )
-        );
-
-        position.y = std::clamp(
-            position.y,
-            work.top,
-            std::max(
-                work.top,
-                work.bottom - HEIGHT
-            )
-        );
-    }
-
-    DWORD style =
-        WS_EX_LAYERED |
-        WS_EX_TOPMOST |
-        WS_EX_TOOLWINDOW;
-
-    if (g_clickThrough)
-        style |= WS_EX_TRANSPARENT;
+    int canvas = CanvasFor(*note);
 
     note->hwnd = CreateWindowExW(
-        style,
+        WS_EX_LAYERED |
+        WS_EX_TOPMOST |
+        WS_EX_TOOLWINDOW |
+        (g_clickThrough ? WS_EX_TRANSPARENT : 0),
         NOTE_CLASS,
         L"PaperMess Note",
         WS_POPUP,
-        position.x - (PAPER_CANVAS - WIDTH) / 2,
-        position.y - (PAPER_CANVAS - HEIGHT) / 2,
-        PAPER_CANVAS,
-        PAPER_CANVAS,
+        position.x - (canvas - note->width) / 2,
+        position.y - (canvas - note->height) / 2,
+        canvas,
+        canvas,
         nullptr,
         nullptr,
         g_instance,
@@ -1049,7 +1790,6 @@ void CreateNote()
             L"PaperMess",
             MB_OK | MB_ICONERROR
         );
-
         return;
     }
 
@@ -1059,16 +1799,13 @@ void CreateNote()
         WS_EX_TOOLWINDOW |
         WS_EX_TRANSPARENT |
         WS_EX_NOACTIVATE,
-
         L"STATIC",
         L"PaperMess Shadow",
         WS_POPUP,
-
-        position.x - (PAPER_CANVAS - WIDTH) / 2,
-        position.y - (PAPER_CANVAS - HEIGHT) / 2,
-        PAPER_CANVAS,
-        PAPER_CANVAS,
-
+        position.x - (canvas - note->width) / 2,
+        position.y - (canvas - note->height) / 2,
+        canvas,
+        canvas,
         nullptr,
         nullptr,
         g_instance,
@@ -1085,30 +1822,21 @@ void CreateNote()
             L"PaperMess",
             MB_OK | MB_ICONERROR
         );
-
-        return;
-    }
-
-    if (!RenderNote(*note) || !note->shadowReady)
-    {
-        DestroyWindow(note->hwnd);
-
-        MessageBoxW(
-            nullptr,
-            L"Unable to render note.",
-            L"PaperMess",
-            MB_OK | MB_ICONERROR
-        );
-
         return;
     }
 
     HWND hwnd = note->hwnd;
+    HWND shadow = note->shadow;
 
     g_notes.push_back(std::move(note));
 
     if (!g_hidden)
+    {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        ShowWindow(shadow, SW_SHOWNOACTIVATE);
+    }
+
+    RenderAndSync(*g_notes.back());
 }
 
 void DeleteNote(Note* note)
@@ -1125,11 +1853,13 @@ void DeleteNote(Note* note)
     if (it == g_notes.end())
         return;
 
-    if ((*it)->editing)
-        EndInlineEdit(*(*it));
+    if (g_activeEditor == note)
+        g_activeEditor = nullptr;
+
+    if (g_formatTarget == note)
+        HideFormatPanel();
 
     DestroyWindow((*it)->hwnd);
-
     g_notes.erase(it);
 }
 
@@ -1144,17 +1874,26 @@ void ToggleVisibility()
     if (GetCapture())
         ReleaseCapture();
 
+    if (g_hidden)
+        HideFormatPanel();
+
     for (auto& note : g_notes)
     {
         note->dragging = false;
         note->rotating = false;
+        note->resizing = false;
 
-        ShowWindow(
-            note->hwnd,
-            g_hidden
-                ? SW_HIDE
-                : SW_SHOWNOACTIVATE
-        );
+        if (g_hidden)
+        {
+            ShowWindow(note->hwnd, SW_HIDE);
+            ShowWindow(note->shadow, SW_HIDE);
+        }
+        else
+        {
+            ShowWindow(note->hwnd, SW_SHOWNOACTIVATE);
+            ShowWindow(note->shadow, SW_SHOWNOACTIVATE);
+            RenderAndSync(*note);
+        }
     }
 }
 
@@ -1165,15 +1904,19 @@ void ToggleClickThrough()
     if (GetCapture())
         ReleaseCapture();
 
+    HideFormatPanel();
+
     for (auto& note : g_notes)
     {
         note->dragging = false;
         note->rotating = false;
+        note->resizing = false;
 
-        LONG_PTR style = GetWindowLongPtrW(
-            note->hwnd,
-            GWL_EXSTYLE
-        );
+        LONG_PTR style =
+            GetWindowLongPtrW(
+                note->hwnd,
+                GWL_EXSTYLE
+            );
 
         if (g_clickThrough)
             style |= WS_EX_TRANSPARENT;
@@ -1200,7 +1943,7 @@ void ToggleClickThrough()
 }
 
 // --------------------------------------------------
-// Application controller
+// Controller
 // --------------------------------------------------
 
 LRESULT CALLBACK ControllerProc(
@@ -1250,12 +1993,14 @@ LRESULT CALLBACK ControllerProc(
         UnregisterHotKey(hwnd, HOTKEY_NEW);
 
         PostQuitMessage(0);
-
         return 0;
     }
 
     return DefWindowProcW(
-        hwnd, message, wParam, lParam
+        hwnd,
+        message,
+        wParam,
+        lParam
     );
 }
 
@@ -1272,36 +2017,34 @@ int WINAPI wWinMain(
     g_instance = instance;
 
     SetProcessDPIAware();
+    EnsureUIFont();
 
     WNDCLASSW noteClass{};
-
     noteClass.style = CS_DBLCLKS;
     noteClass.lpfnWndProc = NoteProc;
     noteClass.hInstance = instance;
     noteClass.lpszClassName = NOTE_CLASS;
-
-    noteClass.hCursor = LoadCursorW(
-        nullptr,
-        IDC_ARROW
-    );
+    noteClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 
     if (!RegisterClassW(&noteClass))
         return 1;
 
     WNDCLASSW controllerClass{};
-
-    controllerClass.lpfnWndProc =
-        ControllerProc;
-
+    controllerClass.lpfnWndProc = ControllerProc;
     controllerClass.hInstance = instance;
-
-    controllerClass.lpszClassName =
-        CONTROLLER_CLASS;
+    controllerClass.lpszClassName = CONTROLLER_CLASS;
 
     if (!RegisterClassW(&controllerClass))
         return 1;
 
-    // Message-only window for global hotkeys.
+    WNDCLASSW panelClass{};
+    panelClass.lpfnWndProc = FormatPanelProc;
+    panelClass.hInstance = instance;
+    panelClass.lpszClassName = FORMAT_PANEL_CLASS;
+    panelClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+
+    if (!RegisterClassW(&panelClass))
+        return 1;
 
     HWND controller = CreateWindowExW(
         0,
@@ -1323,33 +2066,17 @@ int WINAPI wWinMain(
         MOD_ALT |
         MOD_NOREPEAT;
 
-    bool hideRegistered = RegisterHotKey(
-        controller,
-        HOTKEY_HIDE,
-        modifiers,
-        'H'
-    );
+    bool hideRegistered =
+        RegisterHotKey(controller, HOTKEY_HIDE, modifiers, 'H');
 
-    bool passRegistered = RegisterHotKey(
-        controller,
-        HOTKEY_PASS,
-        modifiers,
-        'P'
-    );
+    bool passRegistered =
+        RegisterHotKey(controller, HOTKEY_PASS, modifiers, 'P');
 
-    bool exitRegistered = RegisterHotKey(
-        controller,
-        HOTKEY_EXIT,
-        modifiers,
-        'Q'
-    );
+    bool exitRegistered =
+        RegisterHotKey(controller, HOTKEY_EXIT, modifiers, 'Q');
 
-    bool newRegistered = RegisterHotKey(
-        controller,
-        HOTKEY_NEW,
-        modifiers,
-        'N'
-    );
+    bool newRegistered =
+        RegisterHotKey(controller, HOTKEY_NEW, modifiers, 'N');
 
     if (!hideRegistered ||
         !passRegistered ||
@@ -1364,7 +2091,6 @@ int WINAPI wWinMain(
         );
 
         DestroyWindow(controller);
-
         return 1;
     }
 
@@ -1383,6 +2109,8 @@ int WINAPI wWinMain(
         DispatchMessageW(&message);
     }
 
+    HideFormatPanel();
+
     for (auto& note : g_notes)
     {
         if (IsWindow(note->hwnd))
@@ -1391,8 +2119,17 @@ int WINAPI wWinMain(
 
     g_notes.clear();
 
+    if (IsWindow(g_formatPanel))
+        DestroyWindow(g_formatPanel);
+
     if (IsWindow(controller))
         DestroyWindow(controller);
+
+    if (g_uiFont)
+        DeleteObject(g_uiFont);
+
+    if (g_panelBrush)
+        DeleteObject(g_panelBrush);
 
     return result == -1 ? 1 : 0;
 }
