@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 
@@ -14,6 +14,7 @@
 #include "resource.h"
 #include "PaperRotation.h"
 #include "PaperMaterial.h"
+#include "PaperMesh.h"
 #include "PaperFormat.h"
 
 // --------------------------------------------------
@@ -121,6 +122,8 @@ struct Note
     bool rotating = false;
     bool resizing = false;
 
+    // Static geometry preview; physics will own this state in Phase 04.1.
+    double bendRadians = 0.0;
     double angle = 0.0;
     double rotationStart = 0.0;
     double cursorStart = 0.0;
@@ -227,7 +230,7 @@ int CanvasFor(const Note& note)
     );
 
     int canvas =
-        static_cast<int>(std::ceil(diagonal + 48.0));
+        static_cast<int>(std::ceil(diagonal + (note.bendRadians > 0.0 ? 96.0 : 48.0)));
 
     canvas = std::max(PAPER_CANVAS, canvas);
 
@@ -404,33 +407,29 @@ bool RenderNote(Note& note)
             else
                 pixels[y*width+x] |= 0xFF000000u;
 
-    BOOL result = PaperRotation::Present(
-        note.hwnd,
-        screenDC,
-        pixels,
-        width,
-        height,
-        note.angle,
-        canvas,
-        &destination
-    );
-
-    if (result)
+    BOOL result = FALSE;
+    if (note.bendRadians > 0.0)
     {
-        note.shadowReady =
-            PaperMaterial::RenderShadow(
-                note.shadow,
-                screenDC,
-                width,
-                height,
-                MARGIN,
-                note.angle,
-                canvas,
-                &destination
-            );
-
-        SyncShadow(note);
+        result = PaperMesh::Present(
+            note.hwnd, note.shadow, screenDC, pixels,
+            width, height, MARGIN, note.bendRadians,
+            note.angle, canvas, &destination, note.shadowReady
+        );
     }
+    else
+    {
+        // Keep the validated flat-paper path intact.
+        result = PaperRotation::Present(
+            note.hwnd, screenDC, pixels, width, height,
+            note.angle, canvas, &destination
+        );
+        if (result)
+            note.shadowReady = PaperMaterial::RenderShadow(
+                note.shadow, screenDC, width, height, MARGIN,
+                note.angle, canvas, &destination
+            );
+    }
+    if (result) SyncShadow(note);
 
 
     SelectObject(memoryDC, oldBitmap);
@@ -653,6 +652,20 @@ LRESULT CALLBACK NoteProc(
                 EndInlineEdit(*g_activeEditor);
 
             BringNoteToFront(*note);
+
+            // Ctrl+Shift+Click: cycle flat, gentle curl, stronger curl.
+            if ((wParam & (MK_CONTROL | MK_SHIFT)) == (MK_CONTROL | MK_SHIFT))
+            {
+                const double previous = note->bendRadians;
+                note->bendRadians = previous < 0.1 ? 0.45 :
+                                    previous < 0.6 ? PaperMesh::MAX_BEND : 0.0;
+                if (!RenderNote(*note))
+                {
+                    note->bendRadians = previous;
+                    RenderNote(*note);
+                }
+                return 0;
+            }
 
             POINT cursor{};
             RECT window{};

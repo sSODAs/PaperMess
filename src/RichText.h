@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <dwrite.h>
 #include <d2d1.h>
 #include <wrl/client.h>
@@ -158,7 +158,9 @@ inline size_t Hit(const Note& n,POINT screen) {
     double dx=screen.x-(bounds.left+bounds.right-1)*.5,dy=screen.y-(bounds.top+bounds.bottom-1)*.5;
     double c=std::cos(n.angle),s=std::sin(n.angle);
     float x=static_cast<float>(c*dx+s*dy+(n.width-1)*.5-l.rect.left);
-    float y=static_cast<float>(-s*dx+c*dy+(n.height-1)*.5-l.rect.top-l.offset);
+    const double projectedY = -s*dx+c*dy+(n.height-1)*.5;
+    const double textureY = PaperMesh::UnprojectY(projectedY,n.height,MARGIN,n.bendRadians);
+    float y=static_cast<float>(textureY-l.rect.top-l.offset);
     if(y<0)return 0;for(auto& p:l.paragraphs){if(y>=p.y+p.height)continue;if(p.range.start==p.range.end)return p.range.start;
         BOOL trailing=FALSE,inside=FALSE;DWRITE_HIT_TEST_METRICS m{};
         if(SUCCEEDED(p.layout->HitTestPoint(x,y-p.y,&trailing,&inside,&m)))return std::min(p.range.end,p.range.start+m.textPosition+(trailing?m.length:0));
