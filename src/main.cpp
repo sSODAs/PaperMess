@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "resource.h"
+#include "PaperRotation.h"
 
 // --------------------------------------------------
 // Configuration
@@ -23,6 +24,7 @@ constexpr int HOTKEY_NEW  = 4;
 constexpr int MENU_EDIT   = 100;
 constexpr int MENU_NEW    = 101;
 constexpr int MENU_DELETE = 102;
+constexpr int MENU_RESET_ROTATION = 103;
 constexpr int MENU_COLOR  = 200;
 
 constexpr wchar_t NOTE_CLASS[] =
@@ -66,6 +68,12 @@ struct Note
     int colorIndex = 0;
 
     bool dragging = false;
+    bool rotating = false;
+
+    double angle = 0.0;
+    double rotationStart = 0.0;
+    double cursorStart = 0.0;
+
     POINT dragOffset{};
 };
 
@@ -228,24 +236,13 @@ bool RenderNote(const Note& note)
         }
     }
 
-    SIZE size{ WIDTH, HEIGHT };
-    POINT source{ 0, 0 };
-
-    BLENDFUNCTION blend{};
-    blend.BlendOp = AC_SRC_OVER;
-    blend.SourceConstantAlpha = 255;
-    blend.AlphaFormat = AC_SRC_ALPHA;
-
-    BOOL result = UpdateLayeredWindow(
+    BOOL result = PaperRotation::Present(
         note.hwnd,
         screenDC,
-        nullptr,
-        &size,
-        memoryDC,
-        &source,
-        0,
-        &blend,
-        ULW_ALPHA
+        pixels,
+        WIDTH,
+        HEIGHT,
+        note.angle
     );
 
     if (font)
@@ -461,6 +458,11 @@ void ShowNoteMenu(Note& note)
     );
 
     AppendMenuW(
+        menu, MF_STRING,
+        MENU_RESET_ROTATION, L"Reset rotation"
+    );
+
+    AppendMenuW(
         menu, MF_SEPARATOR, 0, nullptr
     );
 
@@ -502,6 +504,14 @@ void ShowNoteMenu(Note& note)
     else if (command == MENU_NEW)
     {
         CreateNote();
+    }
+    else if (command == MENU_RESET_ROTATION)
+    {
+        double previous = note.angle;
+        note.angle = 0.0;
+
+        if (!RenderNote(note))
+            note.angle = previous;
     }
     else if (command == MENU_DELETE)
     {
@@ -583,7 +593,31 @@ LRESULT CALLBACK NoteProc(
             note->dragOffset.y =
                 cursor.y - window.top;
 
-            note->dragging = true;
+            note->rotating = (wParam & MK_SHIFT) != 0;
+            note->dragging = !note->rotating;
+
+            if (note->rotating)
+            {
+                double cx =
+                    (window.left + window.right) * 0.5;
+
+                double cy =
+                    (window.top + window.bottom) * 0.5;
+
+                double dx = cursor.x - cx;
+                double dy = cursor.y - cy;
+
+                if (dx * dx + dy * dy < 144.0)
+                {
+                    note->rotating = false;
+                    return 0;
+                }
+
+                note->rotationStart = note->angle;
+
+                note->cursorStart =
+                    std::atan2(dy, dx);
+            }
 
             SetCapture(hwnd);
 
@@ -592,6 +626,53 @@ LRESULT CALLBACK NoteProc(
 
         case WM_MOUSEMOVE:
         {
+            if (note->rotating)
+            {
+                POINT cursor{};
+                RECT window{};
+
+                GetCursorPos(&cursor);
+                GetWindowRect(hwnd, &window);
+
+                double cx =
+                    (window.left + window.right) * 0.5;
+
+                double cy =
+                    (window.top + window.bottom) * 0.5;
+
+                double dx = cursor.x - cx;
+                double dy = cursor.y - cy;
+
+                if (dx * dx + dy * dy >= 144.0)
+                {
+                    double current =
+                        std::atan2(dy, dx);
+
+                    double next = std::remainder(
+                        note->rotationStart +
+                        current -
+                        note->cursorStart,
+                        2.0 * PAPER_PI
+                    );
+
+                    double delta = std::remainder(
+                        next - note->angle,
+                        2.0 * PAPER_PI
+                    );
+
+                    if (std::abs(delta) > 0.001)
+                    {
+                        double previous = note->angle;
+                        note->angle = next;
+
+                        if (!RenderNote(*note))
+                            note->angle = previous;
+                    }
+                }
+
+                return 0;
+            }
+
             if (note->dragging)
             {
                 POINT cursor{};
@@ -614,6 +695,7 @@ LRESULT CALLBACK NoteProc(
         case WM_LBUTTONUP:
         {
             note->dragging = false;
+            note->rotating = false;
 
             if (GetCapture() == hwnd)
                 ReleaseCapture();
@@ -624,17 +706,20 @@ LRESULT CALLBACK NoteProc(
         case WM_LBUTTONDBLCLK:
         {
             note->dragging = false;
+            note->rotating = false;
 
             if (GetCapture() == hwnd)
                 ReleaseCapture();
 
-            EditNote(*note);
+            if (!(wParam & MK_SHIFT))
+                EditNote(*note);
 
             return 0;
         }
 
         case WM_CAPTURECHANGED:
             note->dragging = false;
+            note->rotating = false;
             return 0;
 
         case WM_CONTEXTMENU:
@@ -737,10 +822,10 @@ void CreateNote()
         NOTE_CLASS,
         L"PaperMess Note",
         WS_POPUP,
-        position.x,
-        position.y,
-        WIDTH,
-        HEIGHT,
+        position.x - (PAPER_CANVAS - WIDTH) / 2,
+        position.y - (PAPER_CANVAS - HEIGHT) / 2,
+        PAPER_CANVAS,
+        PAPER_CANVAS,
         nullptr,
         nullptr,
         g_instance,
@@ -814,6 +899,7 @@ void ToggleVisibility()
     for (auto& note : g_notes)
     {
         note->dragging = false;
+        note->rotating = false;
 
         ShowWindow(
             note->hwnd,
@@ -834,6 +920,7 @@ void ToggleClickThrough()
     for (auto& note : g_notes)
     {
         note->dragging = false;
+        note->rotating = false;
 
         LONG_PTR style = GetWindowLongPtrW(
             note->hwnd,
