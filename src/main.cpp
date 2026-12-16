@@ -18,6 +18,7 @@
 #include "PaperInteraction.h"
 #include "PaperPeel.h"
 #include "PaperFormat.h"
+#include "PaperPersistence.h"
 
 // --------------------------------------------------
 // Configuration
@@ -113,7 +114,7 @@ struct Note
     int width = DEFAULT_WIDTH;
     int height = DEFAULT_HEIGHT;
 
-    int fontSize = 23;
+    int fontSize = 16;
     int fontIndex = 0;
     COLORREF inkColor = RGB(24, 24, 20);
 
@@ -163,6 +164,7 @@ constexpr size_t MAX_NOTE_LENGTH = 4096;
 // --------------------------------------------------
 
 void CreateNote();
+bool SaveWorkspace();
 void DeleteNote(Note* note);
 void EditNote(Note& note);
 void ShowFormatPanel(Note& note);
@@ -765,7 +767,7 @@ void SetNoteSize(Note& note, int width, int height)
 
 void ResetNoteFormatting(Note& note)
 {
-    note.fontSize = 23;
+    note.fontSize = 16;
     note.fontIndex = 0;
     note.inkColor = RGB(24, 24, 20);
     note.horizontalAlign = 0;
@@ -883,7 +885,7 @@ LRESULT CALLBACK NoteProc(
             ResetDragMotion(*note);
             if (ctrl)
             {
-                // Ctrl in the middle or on the bottom edge does nothing.
+                // Ctrl outside the resize edges and corners does nothing.
                 if (!IsResize(grip)) return 0;
                 note->resizeGrip=grip;
                 note->resizing = true;
@@ -1173,6 +1175,12 @@ LRESULT CALLBACK NoteProc(
             ShowFormatPanel(*note);
             return 0;
 
+        case WM_QUERYENDSESSION:
+            SaveWorkspace();
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wParam) SaveWorkspace();
+            return 0;
         case WM_CLOSE:
             DeleteNote(note);
             return 0;
@@ -1220,19 +1228,8 @@ LRESULT CALLBACK NoteProc(
 // Note manager
 // --------------------------------------------------
 
-void CreateNote()
+bool CreateNoteWindow(std::unique_ptr<Note> note, POINT center)
 {
-    auto note = std::make_unique<Note>();
-
-    note->colorIndex =
-        static_cast<int>(g_notes.size() % COLOR_COUNT);
-
-    POINT position{};
-    GetCursorPos(&position);
-
-    position.x += 20;
-    position.y += 20;
-
     int canvas = CanvasFor(*note);
 
     note->hwnd = CreateWindowExW(
@@ -1243,8 +1240,8 @@ void CreateNote()
         NOTE_CLASS,
         L"PaperMess Note",
         WS_POPUP,
-        position.x - (canvas - note->width) / 2,
-        position.y - (canvas - note->height) / 2,
+        center.x - canvas / 2,
+        center.y - canvas / 2,
         canvas,
         canvas,
         nullptr,
@@ -1261,7 +1258,7 @@ void CreateNote()
             L"PaperMess",
             MB_OK | MB_ICONERROR
         );
-        return;
+        return false;
     }
 
     note->shadow = CreateWindowExW(
@@ -1273,8 +1270,8 @@ void CreateNote()
         L"STATIC",
         L"PaperMess Shadow",
         WS_POPUP,
-        position.x - (canvas - note->width) / 2,
-        position.y - (canvas - note->height) / 2,
+        center.x - canvas / 2,
+        center.y - canvas / 2,
         canvas,
         canvas,
         nullptr,
@@ -1293,7 +1290,7 @@ void CreateNote()
             L"PaperMess",
             MB_OK | MB_ICONERROR
         );
-        return;
+        return false;
     }
 
     HWND hwnd = note->hwnd;
@@ -1307,7 +1304,26 @@ void CreateNote()
         ShowWindow(shadow, SW_SHOWNOACTIVATE);
     }
 
-    RenderAndSync(*g_notes.back());
+    if (!RenderNote(*g_notes.back())) {
+        DestroyWindow(g_notes.back()->hwnd);
+        g_notes.pop_back();
+        return false;
+    }
+    return true;
+}
+
+void CreateNote()
+{
+    if (g_notes.size() >= PaperPersistence::MAX_NOTES) {
+        MessageBoxW(nullptr,L"Workspace note limit reached.",L"PaperMess",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    auto note = std::make_unique<Note>();
+    note->colorIndex=static_cast<int>(g_notes.size()%COLOR_COUNT);
+    POINT center{};GetCursorPos(&center);
+    center.x+=20+note->width/2;
+    center.y+=20+note->height/2;
+    CreateNoteWindow(std::move(note),center);
 }
 
 void DeleteNote(Note* note)
@@ -1417,6 +1433,110 @@ void ToggleClickThrough()
 }
 
 // --------------------------------------------------
+// Workspace persistence (bottom-to-top z order)
+// --------------------------------------------------
+namespace WorkspaceStore {
+using namespace PaperPersistence;
+inline std::filesystem::path dir;
+inline Bytes lastGood;
+inline bool enabled=false, repair=false;
+constexpr UINT_PTR TIMER=0x6101;
+constexpr UINT INTERVAL_MS=2000;
+static_assert(PaperFormat::MIN_SIZE==144 && PaperFormat::MAX_SIZE==624);
+static_assert(std::size(PaperFormat::FONTS)==6 && COLOR_COUNT==5);
+static_assert(MAX_NOTE_LENGTH==MAX_TEXT);
+inline Style ToStyle(NoteStyle s){return {uint32_t(s.size),uint32_t(s.face),uint32_t(s.ink)};}
+inline NoteStyle FromStyle(const Style& s){return {int(s.size),int(s.face),COLORREF(s.ink)};}
+inline bool Capture(Workspace& ws){
+    std::vector<Note*> ordered;
+    // Enumerate real window stacking, ignoring shadow and settings windows.
+    for(HWND h=GetTopWindow(nullptr);h;h=GetWindow(h,GW_HWNDNEXT)){
+        auto it=std::find_if(g_notes.begin(),g_notes.end(),[&](const auto& n){return n->hwnd==h;});
+        if(it!=g_notes.end())ordered.push_back(it->get());
+    }
+    if(ordered.size()!=g_notes.size())return false;
+    ws.reserve(ordered.size());
+    for(auto it=ordered.rbegin();it!=ordered.rend();++it){
+        const Note& n=**it;RECT bounds{};if(!GetWindowRect(n.hwnd,&bounds))return false;
+        Record r;
+        r.x=int32_t((int64_t(bounds.left)+bounds.right)/2);r.y=int32_t((int64_t(bounds.top)+bounds.bottom)/2);
+        r.width=n.width;r.height=n.height;r.color=n.colorIndex;r.hAlign=n.horizontalAlign;r.vAlign=n.verticalAlign;
+        r.base=ToStyle(RichText::Default(n));r.angle=std::remainder(n.angle,2.0*PAPER_PI);
+        // A note in flight saves its original resting curvature, never a transient bend.
+        r.rest=n.peel.stage==PaperPeel::Stage::Attached?n.bending.rest:n.peel.savedRest;
+        r.text.assign(n.text.begin(),n.text.end());
+        r.styles.reserve(n.text.size());r.paragraphs.reserve(n.text.size()+1);
+        for(size_t i=0;i<n.text.size();++i)r.styles.push_back(ToStyle(RichText::At(n,i)));
+        for(size_t i=0;i<=n.text.size();++i)r.paragraphs.push_back(uint32_t(RichText::AlignAt(n,i)));
+        ws.push_back(std::move(r));
+    }
+    return true;
+}
+inline POINT VisibleCenter(const Record& r){
+    POINT p{LONG(r.x),LONG(r.y)};
+    if(MonitorFromPoint(p,MONITOR_DEFAULTTONULL))return p;
+    HMONITOR monitor=MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};mi.cbSize=sizeof(mi);
+    if(monitor && GetMonitorInfoW(monitor,&mi)){
+        auto clampAxis=[](LONG v,LONG low,LONG high,LONG half){
+            if(int64_t(high)-low<=int64_t(half)*2)return LONG((int64_t(low)+high)/2);
+            return std::clamp(v,LONG(low+half),LONG(high-half));
+        };
+        p.x=clampAxis(p.x,mi.rcWork.left,mi.rcWork.right,LONG(r.width/2));
+        p.y=clampAxis(p.y,mi.rcWork.top,mi.rcWork.bottom,LONG(r.height/2));
+    }
+    return p;
+}
+inline bool Restore(const Workspace& ws){
+    for(const auto& r:ws){
+        auto n=std::make_unique<Note>();
+        n->width=int(r.width);n->height=int(r.height);n->colorIndex=int(r.color);
+        n->horizontalAlign=int(r.hAlign);n->verticalAlign=int(r.vAlign);
+        n->fontSize=int(r.base.size);n->fontIndex=int(r.base.face);n->inkColor=COLORREF(r.base.ink);
+        n->angle=r.angle;n->bending.rest=r.rest;PaperBending::Snap(n->bending);
+        n->text.assign(r.text.begin(),r.text.end());n->anchor=n->caret=n->text.size();
+        for(auto& s:r.styles)n->richStyles.push_back(FromStyle(s));
+        for(auto a:r.paragraphs)n->paragraphStyles.push_back(int(a));
+        if(!CreateNoteWindow(std::move(n),VisibleCenter(r)))return false;
+        BringNoteToFront(*g_notes.back());
+    }
+    return true;
+}
+inline void Start(){
+    dir=Directory();std::error_code ec;
+    if(!dir.empty())std::filesystem::create_directories(dir,ec);
+    if(dir.empty()||ec){MessageBoxW(nullptr,L"Cannot open the workspace folder. Auto-save is disabled for this session.",L"PaperMess",MB_OK|MB_ICONWARNING);CreateNote();return;}
+    Workspace ws;Bytes b;
+    auto status=Read(dir/L"workspace.pmws",b,ws);
+    if(status!=ReadStatus::Valid){
+        auto backup=Read(dir/L"workspace.backup.pmws",b,ws);
+        if(backup==ReadStatus::Valid){repair=true;MessageBoxW(nullptr,L"The main workspace could not be read. Restoring the last valid backup.",L"PaperMess",MB_OK|MB_ICONWARNING);}
+        else if(status==ReadStatus::Missing&&backup==ReadStatus::Missing){enabled=true;CreateNote();return;}
+        else{MessageBoxW(nullptr,L"Neither workspace nor backup could be read. Existing files are protected; auto-save is disabled for this session.",L"PaperMess",MB_OK|MB_ICONWARNING);CreateNote();return;}
+    }
+    lastGood=std::move(b);
+    if(!Restore(ws)){
+        MessageBoxW(nullptr,L"Workspace restore was incomplete. Auto-save is disabled to protect the original files.",L"PaperMess",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    enabled=true;
+}
+}
+
+bool SaveWorkspace()
+{
+    using namespace WorkspaceStore;
+    if(!enabled)return true;
+    PaperPersistence::Workspace ws;PaperPersistence::Bytes bytes;
+    if(!Capture(ws)||!PaperPersistence::Encode(ws,bytes))return false;
+    if(!repair && bytes==lastGood)return true;
+    // Backup is always a previously validated snapshot, not an unchecked primary file.
+    const auto& backup=lastGood.empty()?bytes:lastGood;
+    if(!PaperPersistence::AtomicWrite(dir/L"workspace.backup.pmws",backup))return false;
+    if(!PaperPersistence::AtomicWrite(dir/L"workspace.pmws",bytes))return false;
+    lastGood=std::move(bytes);repair=false;return true;
+}
+// --------------------------------------------------
 // Controller
 // --------------------------------------------------
 
@@ -1426,6 +1546,10 @@ LRESULT CALLBACK ControllerProc(
     WPARAM wParam,
     LPARAM lParam)
 {
+    if (message == WM_TIMER && wParam == WorkspaceStore::TIMER) {
+        if (!SaveWorkspace()) OutputDebugStringW(L"PaperMess: auto-save failed.\n");
+        return 0;
+    }
     if (message == WM_HOTKEY)
     {
         if (g_editing)
@@ -1462,6 +1586,7 @@ LRESULT CALLBACK ControllerProc(
 
     if (message == WM_DESTROY)
     {
+        KillTimer(hwnd,WorkspaceStore::TIMER);
         UnregisterHotKey(hwnd, HOTKEY_HIDE);
         UnregisterHotKey(hwnd, HOTKEY_PASS);
         UnregisterHotKey(hwnd, HOTKEY_EXIT);
@@ -1569,7 +1694,12 @@ int WINAPI wWinMain(
         return 1;
     }
 
-    CreateNote();
+    WorkspaceStore::Start();
+    if (WorkspaceStore::enabled) {
+        if (!SaveWorkspace()) OutputDebugStringW(L"PaperMess: initial workspace save failed.\n");
+        if (!SetTimer(controller,WorkspaceStore::TIMER,WorkspaceStore::INTERVAL_MS,nullptr))
+            MessageBoxW(nullptr,L"Auto-save timer failed. Workspace will still be saved on normal exit.",L"PaperMess",MB_OK|MB_ICONWARNING);
+    }
 
     MSG message{};
     BOOL result = 0;
@@ -1584,6 +1714,8 @@ int WINAPI wWinMain(
         DispatchMessageW(&message);
     }
 
+    if (!SaveWorkspace())
+        MessageBoxW(nullptr,L"Unable to save workspace. The last valid saved version is retained where possible.",L"PaperMess",MB_OK|MB_ICONWARNING);
     HideFormatPanel();
 
     for (auto& note : g_notes)
