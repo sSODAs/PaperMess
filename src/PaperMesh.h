@@ -6,15 +6,13 @@
 #include <cstdint>
 #include <vector>
 #include "PaperMaterial.h"
+#include "PaperBending.h"
 
 namespace PaperMesh {
 constexpr int COLS = 12;
-constexpr int ROWS = 16;
-constexpr double PIN_FRACTION = 0.18;
-constexpr double MAX_BEND = 0.80;
+constexpr int ROWS = PaperBending::ROWS;
 
 struct Vec2 { double x, y; };
-struct Profile { double y, z, theta; };
 struct Vertex {
     Vec2 screen, shadow;
     double u, v, z;
@@ -27,37 +25,7 @@ struct Mesh {
     std::vector<Triangle> triangles;
 };
 
-// Inextensible cylindrical arc: top adhesive band stays flat.
-inline Profile BendProfile(double v, int height, int margin, double bend) {
-    const double h = height - 2.0 * margin;
-    const double top = margin - 0.5;
-    const double pin = top + h * PIN_FRACTION;
-    const double free = h * (1.0 - PIN_FRACTION);
-    bend = std::clamp(bend, 0.0, MAX_BEND);
-    if (v <= pin || bend < 1e-8) return {v, 0.0, 0.0};
-    const double theta = bend * (v - pin) / free;
-    const double radius = free / bend;
-    return {pin + radius * std::sin(theta),
-            radius * (1.0 - std::cos(theta)), theta};
-}
-
-// Invert the same piecewise-linear projected rows used by the triangles.
-// Input/output coordinates are in the original paper bitmap's pixel space.
-inline double UnprojectY(double y, int height, int margin, double bend) {
-    if (std::abs(bend) < 1e-8) return y;
-    const double top = margin - 0.5;
-    const double step = (height - 2.0 * margin) / ROWS;
-    for (int j = 0; j < ROWS; ++j) {
-        const double a = top + j * step, b = a + step;
-        const double pa = BendProfile(a, height, margin, bend).y;
-        const double pb = BendProfile(b, height, margin, bend).y;
-        if (y <= pb || j == ROWS - 1)
-            return a + (y - pa) * (b - a) / (pb - pa);
-    }
-    return y;
-}
-
-inline Mesh Build(int width, int height, int margin, double bend,
+inline Mesh Build(int width, int height, int margin, const PaperBending::State& bending,
                   double angle, int canvas) {
     Mesh mesh;
     mesh.vertices.reserve((COLS + 1) * (ROWS + 1));
@@ -67,9 +35,10 @@ inline Mesh Build(int width, int height, int margin, double bend,
     const double c = std::cos(angle), s = std::sin(angle);
     // Fixed upper-left screen-space light, normalized to the flat surface.
     constexpr double lx = -0.35, ly = -0.45, lz = 0.821583836;
+    const auto profile = PaperBending::BuildProfile(height, margin, bending);
     for (int j = 0; j <= ROWS; ++j) {
         const double v = margin - 0.5 + (height - 2.0 * margin) * j / ROWS;
-        const Profile p = BendProfile(v, height, margin, bend);
+        const auto& p = profile[j];
         const double ny = -std::sin(p.theta), nz = std::cos(p.theta);
         const double nxScreen = -s * ny, nyScreen = c * ny;
         const double dot = nxScreen * lx + nyScreen * ly + nz * lz;
@@ -190,9 +159,9 @@ inline std::vector<uint32_t> RasterShadow(const Mesh& mesh, int canvas) {
 }
 
 inline bool Present(HWND paper, HWND shadow, HDC screenDC, const uint32_t* source,
-                    int width,int height,int margin,double bend,double angle,
+                    int width,int height,int margin,const PaperBending::State& bending,double angle,
                     int canvas,POINT* destination,bool& shadowReady) {
-    const auto mesh=Build(width,height,margin,bend,angle,canvas);
+    const auto mesh=Build(width,height,margin,bending,angle,canvas);
     const auto color=RasterPaper(mesh,source,width,height,margin,canvas);
     const auto shade=RasterShadow(mesh,canvas);
     if(!PaperRotation::Present(paper,screenDC,color.data(),canvas,canvas,0.0,canvas,destination))

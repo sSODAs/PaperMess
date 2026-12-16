@@ -159,7 +159,7 @@ inline size_t Hit(const Note& n,POINT screen) {
     double c=std::cos(n.angle),s=std::sin(n.angle);
     float x=static_cast<float>(c*dx+s*dy+(n.width-1)*.5-l.rect.left);
     const double projectedY = -s*dx+c*dy+(n.height-1)*.5;
-    const double textureY = PaperMesh::UnprojectY(projectedY,n.height,MARGIN,n.bendRadians);
+    const double textureY = PaperBending::UnprojectY(projectedY,n.height,MARGIN,n.bending);
     float y=static_cast<float>(textureY-l.rect.top-l.offset);
     if(y<0)return 0;for(auto& p:l.paragraphs){if(y>=p.y+p.height)continue;if(p.range.start==p.range.end)return p.range.start;
         BOOL trailing=FALSE,inside=FALSE;DWRITE_HIT_TEST_METRICS m{};

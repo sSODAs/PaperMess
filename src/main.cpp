@@ -122,8 +122,8 @@ struct Note
     bool rotating = false;
     bool resizing = false;
 
-    // Static geometry preview; physics will own this state in Phase 04.1.
-    double bendRadians = 0.0;
+    PaperBending::State bending;
+    ULONGLONG bendingClock = 0;
     double angle = 0.0;
     double rotationStart = 0.0;
     double cursorStart = 0.0;
@@ -230,7 +230,7 @@ int CanvasFor(const Note& note)
     );
 
     int canvas =
-        static_cast<int>(std::ceil(diagonal + (note.bendRadians > 0.0 ? 96.0 : 48.0)));
+        static_cast<int>(std::ceil(diagonal + 96.0));
 
     canvas = std::max(PAPER_CANVAS, canvas);
 
@@ -408,11 +408,11 @@ bool RenderNote(Note& note)
                 pixels[y*width+x] |= 0xFF000000u;
 
     BOOL result = FALSE;
-    if (note.bendRadians > 0.0)
+    if (PaperBending::Curved(note.bending))
     {
         result = PaperMesh::Present(
             note.hwnd, note.shadow, screenDC, pixels,
-            width, height, MARGIN, note.bendRadians,
+            width, height, MARGIN, note.bending,
             note.angle, canvas, &destination, note.shadowReady
         );
     }
@@ -443,6 +443,62 @@ bool RenderNote(Note& note)
 void RenderAndSync(Note& note)
 {
     RenderNote(note);
+}
+
+// One timer per moving note; idle notes do not render continuously.
+constexpr UINT_PTR BENDING_TIMER = 0x4101;
+constexpr UINT BENDING_FRAME_MS = 33;
+
+void StopBendingTimer(Note& note)
+{
+    KillTimer(note.hwnd, BENDING_TIMER);
+    note.bendingClock = 0;
+}
+
+void StartBendingTimer(Note& note)
+{
+    if (!note.bending.active || note.bendingClock != 0)
+        return;
+    note.bendingClock = GetTickCount64();
+    if (!SetTimer(note.hwnd, BENDING_TIMER, BENDING_FRAME_MS, nullptr))
+    {
+        note.bendingClock = 0;
+        PaperBending::Snap(note.bending);
+        RenderNote(note);
+    }
+}
+
+void TickBending(Note& note)
+{
+    if (!note.bending.active)
+    {
+        StopBendingTimer(note);
+        return;
+    }
+    if (!IsWindowVisible(note.hwnd))
+    {
+        PaperBending::Snap(note.bending);
+        StopBendingTimer(note);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    const double dt = (now - note.bendingClock) * 0.001;
+    note.bendingClock = now;
+    const auto previous = note.bending;
+    PaperBending::Advance(note.bending, dt);
+    if (previous.angle != note.bending.angle)
+    {
+        if (!RenderNote(note))
+        {
+            note.bending = previous;
+            note.bending.active = false;
+            note.bending.velocity.fill(0.0);
+            note.bending.accumulator = 0.0;
+            OutputDebugStringW(L"PaperMess: bending frame failed; stopped animation.\n");
+        }
+    }
+    if (!note.bending.active)
+        StopBendingTimer(note);
 }
 
 // --------------------------------------------------
@@ -653,17 +709,11 @@ LRESULT CALLBACK NoteProc(
 
             BringNoteToFront(*note);
 
-            // Ctrl+Shift+Click: cycle flat, gentle curl, stronger curl.
+            // Change the resting curvature, then let the solver settle.
             if ((wParam & (MK_CONTROL | MK_SHIFT)) == (MK_CONTROL | MK_SHIFT))
             {
-                const double previous = note->bendRadians;
-                note->bendRadians = previous < 0.1 ? 0.45 :
-                                    previous < 0.6 ? PaperMesh::MAX_BEND : 0.0;
-                if (!RenderNote(*note))
-                {
-                    note->bendRadians = previous;
-                    RenderNote(*note);
-                }
+                PaperBending::Cycle(note->bending);
+                StartBendingTimer(*note);
                 return 0;
             }
 
@@ -817,14 +867,19 @@ LRESULT CALLBACK NoteProc(
                 POINT cursor{};
                 GetCursorPos(&cursor);
 
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    cursor.x - note->dragOffset.x,
-                    cursor.y - note->dragOffset.y,
-                    0, 0,
-                    SWP_NOSIZE | SWP_NOACTIVATE
-                );
+                RECT previous{};
+                GetWindowRect(hwnd, &previous);
+                const int x = cursor.x - note->dragOffset.x;
+                const int y = cursor.y - note->dragOffset.y;
+                const double dx = double(x) - previous.left;
+                const double dy = double(y) - previous.top;
+                if (SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE))
+                {
+                    // A displacement-driven flex impulse; not an adhesion force.
+                    PaperBending::Impulse(note->bending, std::hypot(dx, dy));
+                    StartBendingTimer(*note);
+                }
             }
 
             return 0;
@@ -865,6 +920,14 @@ LRESULT CALLBACK NoteProc(
 
             return 0;
         }
+
+        case WM_TIMER:
+            if (wParam == BENDING_TIMER)
+            {
+                TickBending(*note);
+                return 0;
+            }
+            break;
 
         case WM_CAPTURECHANGED:
             note->selectingText = false;
@@ -954,6 +1017,7 @@ LRESULT CALLBACK NoteProc(
             break;
 
         case WM_NCDESTROY:
+            StopBendingTimer(*note);
             if (g_activeEditor == note)
                 g_activeEditor = nullptr;
 
@@ -1127,6 +1191,8 @@ void ToggleVisibility()
 
         if (g_hidden)
         {
+            PaperBending::Snap(note->bending);
+            StopBendingTimer(*note);
             ShowWindow(note->hwnd, SW_HIDE);
             ShowWindow(note->shadow, SW_HIDE);
         }
