@@ -15,6 +15,7 @@
 #include "PaperRotation.h"
 #include "PaperMaterial.h"
 #include "PaperMesh.h"
+#include "PaperPeel.h"
 #include "PaperFormat.h"
 
 // --------------------------------------------------
@@ -123,6 +124,9 @@ struct Note
     bool resizing = false;
 
     PaperBending::State bending;
+    PaperPeel::State peel;
+    POINT peelStart{};
+    POINT peelMoveOffset{};
     ULONGLONG bendingClock = 0;
     double angle = 0.0;
     double rotationStart = 0.0;
@@ -457,27 +461,27 @@ void StopBendingTimer(Note& note)
 
 void StartBendingTimer(Note& note)
 {
-    if (!note.bending.active || note.bendingClock != 0)
+    if (!PaperPeel::NeedsTick(note.peel, note.bending) || note.bendingClock != 0)
         return;
     note.bendingClock = GetTickCount64();
     if (!SetTimer(note.hwnd, BENDING_TIMER, BENDING_FRAME_MS, nullptr))
     {
         note.bendingClock = 0;
-        PaperBending::Snap(note.bending);
+        PaperPeel::Cancel(note.peel, note.bending);
         RenderNote(note);
     }
 }
 
 void TickBending(Note& note)
 {
-    if (!note.bending.active)
+    if (!PaperPeel::NeedsTick(note.peel, note.bending))
     {
         StopBendingTimer(note);
         return;
     }
     if (!IsWindowVisible(note.hwnd))
     {
-        PaperBending::Snap(note.bending);
+        PaperPeel::Cancel(note.peel, note.bending);
         StopBendingTimer(note);
         return;
     }
@@ -485,20 +489,97 @@ void TickBending(Note& note)
     const double dt = (now - note.bendingClock) * 0.001;
     note.bendingClock = now;
     const auto previous = note.bending;
-    PaperBending::Advance(note.bending, dt);
-    if (previous.angle != note.bending.angle)
+    PaperPeel::Advance(note.peel, note.bending, dt);
+    if (previous.angle != note.bending.angle || previous.lift != note.bending.lift)
     {
         if (!RenderNote(note))
         {
-            note.bending = previous;
-            note.bending.active = false;
-            note.bending.velocity.fill(0.0);
-            note.bending.accumulator = 0.0;
-            OutputDebugStringW(L"PaperMess: bending frame failed; stopped animation.\n");
+            PaperPeel::Cancel(note.peel, note.bending);
+            RenderNote(note);
+            StopBendingTimer(note);
+            OutputDebugStringW(L"PaperMess: peel/bending frame failed; restored rest state.\n");
+            return;
         }
     }
-    if (!note.bending.active)
+    if (!PaperPeel::NeedsTick(note.peel, note.bending))
         StopBendingTimer(note);
+}
+
+bool IsPeelGrip(const Note& note, POINT cursor)
+{
+    RECT bounds{};
+    if (!GetWindowRect(note.hwnd, &bounds)) return false;
+    const double dx=cursor.x-(bounds.left+bounds.right-1)*.5;
+    const double dy=cursor.y-(bounds.top+bounds.bottom-1)*.5;
+    const double c=std::cos(note.angle), s=std::sin(note.angle);
+    const double x=c*dx+s*dy+(note.width-1)*.5;
+    const double projectedY=-s*dx+c*dy+(note.height-1)*.5;
+    const double y=PaperBending::UnprojectY(projectedY,note.height,MARGIN,note.bending);
+    const double top=MARGIN-.5, bottom=note.height-MARGIN-.5;
+    const double grip=std::min(24.,(bottom-top)*.18);
+    return x>=MARGIN-1. && x<=note.width-MARGIN &&
+           y>= bottom-grip && y<=bottom+1.;
+}
+
+bool BeginPeelGesture(Note& note)
+{
+    POINT cursor{};
+    if (!GetCursorPos(&cursor) || !IsPeelGrip(note,cursor)) return false;
+    if (note.peel.stage==PaperPeel::Stage::Reattaching) {
+        PaperPeel::Cancel(note.peel,note.bending);
+        RenderNote(note);
+    }
+    if (!PaperPeel::Begin(note.peel,note.bending)) return false;
+    note.peelStart=cursor;
+    note.dragging=note.rotating=note.resizing=false;
+    SetCapture(note.hwnd);
+    if (GetCapture()!=note.hwnd) {
+        PaperPeel::Cancel(note.peel,note.bending);
+        RenderNote(note);
+        return false;
+    }
+    return true;
+}
+
+void UpdatePeelGesture(Note& note)
+{
+    POINT cursor{}; RECT bounds{};
+    if (!GetCursorPos(&cursor) || !GetWindowRect(note.hwnd,&bounds)) return;
+    if (note.peel.stage==PaperPeel::Stage::Peeling) {
+        const double dx=double(cursor.x)-note.peelStart.x;
+        const double dy=double(cursor.y)-note.peelStart.y;
+        // A mouse has no depth axis: displacement in any direction is a pull.
+        const double pull=std::hypot(dx,dy);
+        const double height=note.height-2.0*MARGIN;
+        if (pull<3.0) return;
+        const auto oldAngles=note.bending.angle;
+        if (PaperPeel::Pull(note.peel,note.bending,pull,height)) {
+            // Anchor the transfer at the threshold, retaining any overshoot.
+            const double ratio=PaperPeel::PullThreshold(height)/pull;
+            note.peelMoveOffset={
+                static_cast<LONG>(std::lround(note.peelStart.x+dx*ratio))-bounds.left,
+                static_cast<LONG>(std::lround(note.peelStart.y+dy*ratio))-bounds.top};
+        }
+        if (oldAngles!=note.bending.angle) RenderNote(note);
+        StartBendingTimer(note);
+    }
+    if (note.peel.stage==PaperPeel::Stage::Detached) {
+        const int x=cursor.x-note.peelMoveOffset.x;
+        const int y=cursor.y-note.peelMoveOffset.y;
+        if (x!=bounds.left || y!=bounds.top) {
+            if (SetWindowPos(note.hwnd,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE)) {
+                PaperBending::Impulse(note.bending,std::hypot(double(x)-bounds.left,double(y)-bounds.top));
+                StartBendingTimer(note);
+            }
+        }
+    }
+}
+
+void FinishPeelGesture(Note& note)
+{
+    if (!PaperPeel::Holding(note.peel)) return;
+    PaperPeel::Release(note.peel,note.bending);
+    StartBendingTimer(note);
 }
 
 // --------------------------------------------------
@@ -690,6 +771,20 @@ LRESULT CALLBACK NoteProc(
 
     switch (message)
     {
+        case WM_SETCURSOR:
+        {
+            if (LOWORD(lParam)==HTCLIENT) {
+                POINT cursor{}; GetCursorPos(&cursor);
+                const bool modified=(GetKeyState(VK_CONTROL)&0x8000) ||
+                                    (GetKeyState(VK_SHIFT)&0x8000);
+                const bool grip=!modified && !note->editing &&
+                                IsPeelGrip(*note,cursor);
+                SetCursor(LoadCursorW(nullptr,grip ? IDC_HAND :
+                    (note->editing ? IDC_IBEAM : IDC_ARROW)));
+                return TRUE;
+            }
+            break;
+        }
         case WM_LBUTTONDOWN:
         {
             if (note->editing)
@@ -709,11 +804,19 @@ LRESULT CALLBACK NoteProc(
 
             BringNoteToFront(*note);
 
-            // Change the resting curvature, then let the solver settle.
+            if (PaperPeel::Holding(note->peel)) return 0;
+            // Bottom edge: natural peel.
+            // If the grip cannot start, do not swallow the ordinary drag.
+            if (!(wParam & (MK_CONTROL | MK_SHIFT)) &&
+                BeginPeelGesture(*note)) return 0;
+
+            // Preserve the original rest-shape shortcut, except during reattachment.
             if ((wParam & (MK_CONTROL | MK_SHIFT)) == (MK_CONTROL | MK_SHIFT))
             {
-                PaperBending::Cycle(note->bending);
-                StartBendingTimer(*note);
+                if (note->peel.stage == PaperPeel::Stage::Attached) {
+                    PaperBending::Cycle(note->bending);
+                    StartBendingTimer(*note);
+                }
                 return 0;
             }
 
@@ -771,6 +874,10 @@ LRESULT CALLBACK NoteProc(
 
         case WM_MOUSEMOVE:
         {
+            if (PaperPeel::Holding(note->peel)) {
+                UpdatePeelGesture(*note);
+                return 0;
+            }
             if (note->selectingText)
             {
                 POINT p{}; GetCursorPos(&p);
@@ -887,6 +994,7 @@ LRESULT CALLBACK NoteProc(
 
         case WM_LBUTTONUP:
         {
+            FinishPeelGesture(*note);
             note->selectingText = false;
             note->dragging = false;
             note->rotating = false;
@@ -900,6 +1008,11 @@ LRESULT CALLBACK NoteProc(
 
         case WM_LBUTTONDBLCLK:
         {
+            if (PaperPeel::Holding(note->peel)) {
+                FinishPeelGesture(*note);
+                if (GetCapture()==hwnd) ReleaseCapture();
+                return 0;
+            }
             note->dragging = false;
             note->rotating = false;
             note->resizing = false;
@@ -929,7 +1042,13 @@ LRESULT CALLBACK NoteProc(
             }
             break;
 
+        case WM_CANCELMODE:
+            FinishPeelGesture(*note);
+            if (GetCapture()==hwnd) ReleaseCapture();
+            return 0;
+
         case WM_CAPTURECHANGED:
+            FinishPeelGesture(*note);
             note->selectingText = false;
             note->dragging = false;
             note->rotating = false;
@@ -1005,6 +1124,8 @@ LRESULT CALLBACK NoteProc(
             return 0;
 
         case WM_CONTEXTMENU:
+            FinishPeelGesture(*note);
+            if (GetCapture()==hwnd) ReleaseCapture();
             ShowFormatPanel(*note);
             return 0;
 
@@ -1191,7 +1312,7 @@ void ToggleVisibility()
 
         if (g_hidden)
         {
-            PaperBending::Snap(note->bending);
+            PaperPeel::Cancel(note->peel, note->bending);
             StopBendingTimer(*note);
             ShowWindow(note->hwnd, SW_HIDE);
             ShowWindow(note->shadow, SW_HIDE);
@@ -1220,6 +1341,7 @@ void ToggleClickThrough()
         note->rotating = false;
         note->resizing = false;
 
+        if (g_clickThrough) FinishPeelGesture(*note);
         LONG_PTR style =
             GetWindowLongPtrW(
                 note->hwnd,

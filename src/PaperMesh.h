@@ -48,8 +48,8 @@ inline Mesh Build(int width, int height, int margin, const PaperBending::State& 
             const double u = margin - 0.5 + (width - 2.0 * margin) * i / COLS;
             const double x = u - cx, y = p.y - cy;
             Vec2 screen{center + c*x - s*y, center + s*x + c*y};
-            Vec2 shadow{screen.x + PaperMaterial::SHADOW_OFFSET_X + p.z*0.10,
-                        screen.y + PaperMaterial::SHADOW_OFFSET_Y + p.z*0.12};
+            Vec2 shadow{screen.x + PaperMaterial::SHADOW_OFFSET_X + p.z*0.10 + bending.lift*0.12,
+                        screen.y + PaperMaterial::SHADOW_OFFSET_Y + p.z*0.12 + bending.lift*0.16};
             mesh.vertices.push_back({screen, shadow, u, v, p.z,
                 {nxScreen, nyScreen, nz}, light});
         }
