@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 
 constexpr int PAPER_CANVAS = 400;
@@ -83,6 +84,19 @@ namespace PaperRotation
         uint32_t* output,
         double angle)
     {
+        if (width == PAPER_CANVAS &&
+            height == PAPER_CANVAS &&
+            angle == 0.0)
+        {
+            std::copy_n(
+                source,
+                PAPER_CANVAS * PAPER_CANVAS,
+                output
+            );
+
+            return;
+        }
+
         const double c = std::cos(angle);
         const double s = std::sin(angle);
 

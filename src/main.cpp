@@ -7,13 +7,14 @@
 
 #include "resource.h"
 #include "PaperRotation.h"
+#include "PaperMaterial.h"
 
 // --------------------------------------------------
 // Configuration
 // --------------------------------------------------
 
 constexpr int WIDTH  = 280;
-constexpr int HEIGHT = 250;
+constexpr int HEIGHT = 280;
 constexpr int MARGIN = 12;
 
 constexpr int HOTKEY_HIDE = 1;
@@ -45,11 +46,11 @@ struct PaperColor
 };
 
 constexpr PaperColor PALETTE[] = {
-    { L"Yellow", 0xFFFFE99D, 0xFFF3DB86 },
-    { L"Pink",   0xFFF2C2CE, 0xFFE0A8B6 },
-    { L"Blue",   0xFFBDD9EF, 0xFFA5C2DC },
-    { L"Green",  0xFFCCE2B3, 0xFFB2CA99 },
-    { L"White",  0xFFF2EFE5, 0xFFDFDBD0 }
+    { L"Yellow", 0xFFE1F43B, 0xFFE1F43B },
+    { L"Pink",   0xFFFFB5CF, 0xFFFFB5CF },
+    { L"Blue",   0xFFB9DDF8, 0xFFB9DDF8 },
+    { L"Green",  0xFFC4ECA2, 0xFFC4ECA2 },
+    { L"White",  0xFFF7F5ED, 0xFFF7F5ED }
 };
 
 constexpr int COLOR_COUNT = 5;
@@ -61,9 +62,13 @@ constexpr int COLOR_COUNT = 5;
 struct Note
 {
     HWND hwnd = nullptr;
+    HWND shadow = nullptr;
+    bool shadowReady = false;
 
-    std::wstring text =
-        L"New note";
+    std::wstring text;
+
+    bool editing = false;
+    bool selectAll = false;
 
     int colorIndex = 0;
 
@@ -84,6 +89,9 @@ std::vector<std::unique_ptr<Note>> g_notes;
 bool g_hidden = false;
 bool g_clickThrough = false;
 bool g_editing = false;
+Note* g_activeEditor = nullptr;
+
+constexpr size_t MAX_NOTE_LENGTH = 4096;
 
 // --------------------------------------------------
 // Forward declarations
@@ -98,7 +106,38 @@ void ShowNoteMenu(Note& note);
 // Rendering
 // --------------------------------------------------
 
-bool RenderNote(const Note& note)
+void SyncShadow(Note& note)
+{
+    if (!note.shadow || !note.hwnd)
+        return;
+
+    if (!note.shadowReady ||
+        !IsWindowVisible(note.hwnd))
+    {
+        ShowWindow(note.shadow, SW_HIDE);
+        return;
+    }
+
+    RECT bounds{};
+
+    if (!GetWindowRect(note.hwnd, &bounds))
+        return;
+
+    // Keep the shadow directly behind its paper.
+    SetWindowPos(
+        note.shadow,
+        note.hwnd,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        SWP_NOACTIVATE |
+        SWP_NOOWNERZORDER |
+        SWP_SHOWWINDOW
+    );
+}
+
+bool RenderNote(Note& note)
 {
     HDC screenDC = GetDC(nullptr);
 
@@ -161,38 +200,30 @@ bool RenderNote(const Note& note)
     {
         for (int x = 0; x < WIDTH; ++x)
         {
-            bool inside =
-                x >= MARGIN &&
-                x < WIDTH - MARGIN &&
-                y >= MARGIN &&
-                y < HEIGHT - MARGIN;
-
-            uint32_t color = 0x00000000;
-
-            if (inside)
-            {
-                color = paper.body;
-
-                if (y < MARGIN + 30)
-                    color = paper.adhesive;
-            }
-
-            pixels[y * WIDTH + x] = color;
+            pixels[y * WIDTH + x] =
+                PaperMaterial::SurfacePixel(
+                    paper.body,
+                    x,
+                    y,
+                    WIDTH,
+                    HEIGHT,
+                    MARGIN
+                );
         }
     }
 
     // Render note content.
 
     HFONT font = CreateFontW(
-        -20, 0, 0, 0,
-        FW_NORMAL,
+        -23, 0, 0, 0,
+        FW_SEMIBOLD,
         FALSE, FALSE, FALSE,
         DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY,
         DEFAULT_PITCH,
-        L"Segoe UI"
+        L"Segoe Print"
     );
 
     HGDIOBJ oldFont = nullptr;
@@ -201,18 +232,33 @@ bool RenderNote(const Note& note)
         oldFont = SelectObject(memoryDC, font);
 
     SetBkMode(memoryDC, TRANSPARENT);
-    SetTextColor(memoryDC, RGB(65, 55, 42));
+    SetTextColor(memoryDC, RGB(24, 24, 20));
 
     RECT textRect{
-        MARGIN + 16,
-        MARGIN + 42,
-        WIDTH - MARGIN - 16,
-        HEIGHT - MARGIN - 12
+        MARGIN + 18,
+        MARGIN + 22,
+        WIDTH - MARGIN - 18,
+        HEIGHT - MARGIN - 18
     };
+
+    std::wstring displayText = note.text;
+
+    if (note.editing)
+    {
+        if (note.selectAll)
+        {
+            SetBkMode(memoryDC, OPAQUE);
+            SetBkColor(memoryDC, RGB(175, 199, 226));
+        }
+        else
+        {
+            displayText += L"|";
+        }
+    }
 
     DrawTextW(
         memoryDC,
-        note.text.c_str(),
+        displayText.c_str(),
         -1,
         &textRect,
         DT_LEFT |
@@ -244,6 +290,28 @@ bool RenderNote(const Note& note)
         HEIGHT,
         note.angle
     );
+
+    if (result)
+    {
+        note.shadowReady =
+            PaperMaterial::RenderShadow(
+                note.shadow,
+                screenDC,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                note.angle
+            );
+
+        if (!note.shadowReady)
+        {
+            OutputDebugStringW(
+                L"PaperMess: Shadow rendering failed.\n"
+            );
+        }
+
+        SyncShadow(note);
+    }
 
     if (font)
     {
@@ -279,131 +347,169 @@ void BringNoteToFront(Note& note)
 // Text editor
 // --------------------------------------------------
 
-INT_PTR CALLBACK EditorProc(
-    HWND dialog,
-    UINT message,
-    WPARAM wParam,
-    LPARAM lParam)
+void EndInlineEdit(Note& note)
 {
-    if (message == WM_INITDIALOG)
-    {
-        auto* note =
-            reinterpret_cast<Note*>(lParam);
+    if (!note.editing)
+        return;
 
-        SetWindowLongPtrW(
-            dialog,
-            DWLP_USER,
-            reinterpret_cast<LONG_PTR>(note)
-        );
+    note.editing = false;
+    note.selectAll = false;
 
-        SetDlgItemTextW(
-            dialog,
-            IDC_NOTE_TEXT,
-            note->text.c_str()
-        );
+    if (g_activeEditor == &note)
+        g_activeEditor = nullptr;
 
-        SendDlgItemMessageW(
-            dialog,
-            IDC_NOTE_TEXT,
-            EM_SETLIMITTEXT,
-            4096,
-            0
-        );
-
-        return TRUE;
-    }
-
-    if (message == WM_COMMAND)
-    {
-        switch (LOWORD(wParam))
-        {
-            case IDOK:
-            {
-                auto* note =
-                    reinterpret_cast<Note*>(
-                        GetWindowLongPtrW(
-                            dialog,
-                            DWLP_USER
-                        )
-                    );
-
-                HWND edit = GetDlgItem(
-                    dialog,
-                    IDC_NOTE_TEXT
-                );
-
-                int length =
-                    GetWindowTextLengthW(edit);
-
-                std::wstring text(
-                    length + 1,
-                    L'\0'
-                );
-
-                int copied = GetWindowTextW(
-                    edit,
-                    text.data(),
-                    length + 1
-                );
-
-                text.resize(copied);
-
-                if (note)
-                    note->text = std::move(text);
-
-                EndDialog(dialog, IDOK);
-
-                return TRUE;
-            }
-
-            case IDCANCEL:
-                EndDialog(dialog, IDCANCEL);
-                return TRUE;
-        }
-    }
-
-    if (message == WM_CLOSE)
-    {
-        EndDialog(dialog, IDCANCEL);
-        return TRUE;
-    }
-
-    return FALSE;
+    RenderNote(note);
 }
 
 void EditNote(Note& note)
 {
-    if (g_editing)
+    if (g_editing || g_clickThrough)
         return;
+
+    if (g_activeEditor &&
+        g_activeEditor != &note)
+    {
+        EndInlineEdit(*g_activeEditor);
+    }
 
     BringNoteToFront(note);
 
-    g_editing = true;
+    SetForegroundWindow(note.hwnd);
+    SetFocus(note.hwnd);
 
-    INT_PTR result = DialogBoxParamW(
-        g_instance,
-        MAKEINTRESOURCEW(IDD_NOTE_EDITOR),
-        note.hwnd,
-        EditorProc,
-        reinterpret_cast<LPARAM>(&note)
-    );
+    if (GetFocus() != note.hwnd)
+        return;
 
-    g_editing = false;
+    g_activeEditor = &note;
 
-    if (result == IDOK)
-        RenderNote(note);
+    note.editing = true;
+    note.selectAll = false;
 
-    if (result == -1)
-    {
-        MessageBoxW(
-            note.hwnd,
-            L"Unable to open note editor.",
-            L"PaperMess",
-            MB_OK | MB_ICONERROR
-        );
-    }
+    RenderNote(note);
 }
 
+void InsertNoteText(
+    Note& note,
+    const std::wstring& value)
+{
+    if (value.empty())
+        return;
+
+    if (note.selectAll)
+    {
+        note.text.clear();
+        note.selectAll = false;
+    }
+
+    size_t available =
+        MAX_NOTE_LENGTH - note.text.size();
+
+    std::wstring input =
+        value.substr(0, available);
+
+    if (input.size() < value.size() &&
+        !input.empty())
+    {
+        wchar_t last = input.back();
+
+        if (last >= 0xD800 && last <= 0xDBFF)
+            input.pop_back();
+    }
+
+    note.text += input;
+
+    RenderNote(note);
+}
+
+void DeleteLastCharacter(Note& note)
+{
+    if (note.selectAll)
+    {
+        note.text.clear();
+        note.selectAll = false;
+    }
+    else if (!note.text.empty())
+    {
+        wchar_t last = note.text.back();
+        note.text.pop_back();
+
+        // Keep UTF-16 surrogate pairs together.
+        if (last >= 0xDC00 &&
+            last <= 0xDFFF &&
+            !note.text.empty())
+        {
+            wchar_t previous = note.text.back();
+
+            if (previous >= 0xD800 &&
+                previous <= 0xDBFF)
+            {
+                note.text.pop_back();
+            }
+        }
+    }
+
+    RenderNote(note);
+}
+
+void PasteNoteText(Note& note)
+{
+    if (!OpenClipboard(note.hwnd))
+        return;
+
+    std::wstring value;
+
+    HANDLE handle =
+        GetClipboardData(CF_UNICODETEXT);
+
+    if (handle)
+    {
+        const wchar_t* data =
+            static_cast<const wchar_t*>(
+                GlobalLock(handle)
+            );
+
+        if (data)
+        {
+            size_t limit =
+                GlobalSize(handle) /
+                sizeof(wchar_t);
+
+            for (size_t i = 0;
+                 i < limit &&
+                 data[i] != L'\0' &&
+                 value.size() < MAX_NOTE_LENGTH;
+                 ++i)
+            {
+                wchar_t ch = data[i];
+
+                if (ch == L'\r')
+                {
+                    if (i + 1 < limit &&
+                        data[i + 1] == L'\n')
+                    {
+                        ++i;
+                    }
+
+                    value.push_back(L'\n');
+                }
+                else if (ch == L'\t')
+                {
+                    value.push_back(L' ');
+                }
+                else if (ch == L'\n' || ch >= 32)
+                {
+                    value.push_back(ch);
+                }
+            }
+
+            GlobalUnlock(handle);
+        }
+    }
+
+    CloseClipboard();
+
+    InsertNoteText(note, value);
+}
 // --------------------------------------------------
 // Context menu
 // --------------------------------------------------
@@ -579,6 +685,12 @@ LRESULT CALLBACK NoteProc(
             if (g_editing)
                 return 0;
 
+            if (note->editing)
+                return 0;
+
+            if (g_activeEditor)
+                EndInlineEdit(*g_activeEditor);
+
             BringNoteToFront(*note);
 
             POINT cursor{};
@@ -722,7 +834,92 @@ LRESULT CALLBACK NoteProc(
             note->rotating = false;
             return 0;
 
+        case WM_KEYDOWN:
+        {
+            if (!note->editing)
+                break;
+
+            bool ctrl =
+                (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+            bool alt =
+                (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+            if (wParam == VK_ESCAPE)
+            {
+                EndInlineEdit(*note);
+                return 0;
+            }
+
+            if (ctrl && !alt && wParam == 'A')
+            {
+                note->selectAll = true;
+                RenderNote(*note);
+                return 0;
+            }
+
+            if (ctrl && !alt && wParam == 'V')
+            {
+                PasteNoteText(*note);
+                return 0;
+            }
+
+            if (wParam == VK_DELETE &&
+                note->selectAll)
+            {
+                DeleteLastCharacter(*note);
+                return 0;
+            }
+
+            return 0;
+        }
+
+        case WM_CHAR:
+        {
+            if (!note->editing)
+                return 0;
+
+            switch (wParam)
+            {
+                case 8:
+                    DeleteLastCharacter(*note);
+                    break;
+
+                case 13:
+                    InsertNoteText(*note, L"\n");
+                    break;
+
+                case 9:
+                    InsertNoteText(*note, L"    ");
+                    break;
+
+                default:
+                    if (wParam >= 32 && wParam != 127)
+                    {
+                        InsertNoteText(
+                            *note,
+                            std::wstring(
+                                1,
+                                static_cast<wchar_t>(wParam)
+                            )
+                        );
+                    }
+                    break;
+            }
+
+            return 0;
+        }
+
+        case WM_KILLFOCUS:
+            if (note->editing)
+                EndInlineEdit(*note);
+
+            return 0;
+
         case WM_CONTEXTMENU:
+            if (note->editing)
+                EndInlineEdit(*note);
+
             ShowNoteMenu(*note);
             return 0;
 
@@ -732,7 +929,26 @@ LRESULT CALLBACK NoteProc(
 
             return 0;
 
+        case WM_WINDOWPOSCHANGED:
+            SyncShadow(*note);
+            break;
+
         case WM_NCDESTROY:
+            if (g_activeEditor == note)
+                g_activeEditor = nullptr;
+
+            note->editing = false;
+            note->selectAll = false;
+
+            if (note->shadow)
+            {
+                HWND shadow = note->shadow;
+                note->shadow = nullptr;
+                note->shadowReady = false;
+
+                DestroyWindow(shadow);
+            }
+
             SetWindowLongPtrW(
                 hwnd,
                 GWLP_USERDATA,
@@ -762,14 +978,7 @@ void CreateNote()
             g_notes.size() % COLOR_COUNT
         );
 
-    if (g_notes.empty())
-    {
-        note->text =
-            L"PaperMess\n\n"
-            L"Double click to edit.\n"
-            L"Right click for options.\n\n"
-            L"Ctrl + Alt + N";
-    }
+    // New notes start with blank paper.
 
     POINT position{};
     GetCursorPos(&position);
@@ -844,7 +1053,43 @@ void CreateNote()
         return;
     }
 
-    if (!RenderNote(*note))
+    note->shadow = CreateWindowExW(
+        WS_EX_LAYERED |
+        WS_EX_TOPMOST |
+        WS_EX_TOOLWINDOW |
+        WS_EX_TRANSPARENT |
+        WS_EX_NOACTIVATE,
+
+        L"STATIC",
+        L"PaperMess Shadow",
+        WS_POPUP,
+
+        position.x - (PAPER_CANVAS - WIDTH) / 2,
+        position.y - (PAPER_CANVAS - HEIGHT) / 2,
+        PAPER_CANVAS,
+        PAPER_CANVAS,
+
+        nullptr,
+        nullptr,
+        g_instance,
+        nullptr
+    );
+
+    if (!note->shadow)
+    {
+        DestroyWindow(note->hwnd);
+
+        MessageBoxW(
+            nullptr,
+            L"Unable to create shadow window.",
+            L"PaperMess",
+            MB_OK | MB_ICONERROR
+        );
+
+        return;
+    }
+
+    if (!RenderNote(*note) || !note->shadowReady)
     {
         DestroyWindow(note->hwnd);
 
@@ -879,6 +1124,9 @@ void DeleteNote(Note* note)
 
     if (it == g_notes.end())
         return;
+
+    if ((*it)->editing)
+        EndInlineEdit(*(*it));
 
     DestroyWindow((*it)->hwnd);
 
@@ -965,6 +1213,9 @@ LRESULT CALLBACK ControllerProc(
     {
         if (g_editing)
             return 0;
+
+        if (g_activeEditor)
+            EndInlineEdit(*g_activeEditor);
 
         switch (wParam)
         {
