@@ -95,33 +95,35 @@ struct NoteStyle
     bool operator==(const NoteStyle&) const = default;
 };
 
-struct Note
+// Durable note state: no HWND, renderer or active gesture is required.
+struct NoteData
+{
+    std::wstring text;
+    std::vector<NoteStyle> richStyles;
+    std::vector<int> paragraphStyles;
+    int colorIndex = 0;
+    int width = DEFAULT_WIDTH;
+    int height = DEFAULT_HEIGHT;
+    int fontSize = 16;
+    int fontIndex = 0;
+    COLORREF inkColor = RGB(24, 24, 20);
+    int horizontalAlign = 0;
+    int verticalAlign = 0;
+    POINT center{};
+    double angle = 0.0;
+    double restCurvature = 0.0;
+};
+
+// Runtime presentation only. Resetting this must not erase NoteData.
+struct NoteView
 {
     HWND hwnd = nullptr;
     HWND shadow = nullptr;
     bool shadowReady = false;
-
-    std::wstring text;
-
     bool editing = false;
     size_t anchor = 0;
     size_t caret = 0;
     bool selectingText = false;
-    std::vector<NoteStyle> richStyles;
-    std::vector<int> paragraphStyles;
-
-    int colorIndex = 0;
-
-    int width = DEFAULT_WIDTH;
-    int height = DEFAULT_HEIGHT;
-
-    int fontSize = 16;
-    int fontIndex = 0;
-    COLORREF inkColor = RGB(24, 24, 20);
-
-    int horizontalAlign = 0;
-    int verticalAlign = 0;
-
     bool dragging = false;
     bool rotating = false;
     bool resizing = false;
@@ -129,19 +131,19 @@ struct Note
     double dragPull = 0.0;
     PaperInteraction::Motion dragMotion;
     ULONGLONG dragClock = 0;
-
     PaperBending::State bending;
     PaperPeel::State peel;
     ULONGLONG bendingClock = 0;
-    double angle = 0.0;
     double rotationStart = 0.0;
     double cursorStart = 0.0;
-
     POINT dragOffset{};
     POINT resizeStart{};
     int resizeStartWidth = DEFAULT_WIDTH;
     int resizeStartHeight = DEFAULT_HEIGHT;
 };
+
+// Compatibility facade: existing renderer and RichText can keep field access.
+struct Note : NoteData, NoteView {};
 
 HINSTANCE g_instance = nullptr;
 
@@ -1191,7 +1193,14 @@ LRESULT CALLBACK NoteProc(
             return 0;
 
         case WM_WINDOWPOSCHANGED:
+        {
+            RECT bounds{};
+            if (GetWindowRect(hwnd,&bounds)) {
+                note->center={LONG((int64_t(bounds.left)+bounds.right)/2),
+                              LONG((int64_t(bounds.top)+bounds.bottom)/2)};
+            }
             SyncShadow(*note);
+        }
             break;
 
         case WM_NCDESTROY:
@@ -1218,6 +1227,7 @@ LRESULT CALLBACK NoteProc(
                 GWLP_USERDATA,
                 0
             );
+            note->hwnd=nullptr;
             break;
     }
 
@@ -1233,85 +1243,80 @@ LRESULT CALLBACK NoteProc(
 // Note manager
 // --------------------------------------------------
 
+// Synchronize the durable model before releasing its presentation.
+bool SnapshotNoteView(Note& note)
+{
+    if (!note.hwnd || !IsWindow(note.hwnd)) return false;
+    RECT bounds{};
+    if (!GetWindowRect(note.hwnd,&bounds)) return false;
+    note.center={LONG((int64_t(bounds.left)+bounds.right)/2),
+                 LONG((int64_t(bounds.top)+bounds.bottom)/2)};
+    note.restCurvature=note.peel.stage==PaperPeel::Stage::Attached
+        ? note.bending.rest : note.peel.savedRest;
+    return true;
+}
+
+bool DetachNoteView(Note& note)
+{
+    if (!note.hwnd) return !note.shadow;
+    if (!SnapshotNoteView(note)) return false;
+    if (g_formatTarget==&note) HideFormatPanel();
+    if (g_activeEditor==&note) EndInlineEdit(note);
+    if (GetCapture()==note.hwnd) ReleaseCapture();
+    StopBendingTimer(note);
+    HWND hwnd=note.hwnd;
+    if (!DestroyWindow(hwnd)) return false;
+    // WM_NCDESTROY owns shadow destruction and clears the HWND.
+    if (note.hwnd || note.shadow) return false;
+    static_cast<NoteView&>(note)=NoteView{};
+    return true;
+}
+
+bool AttachNoteView(Note& note)
+{
+    if (note.hwnd || note.shadow) return false;
+    static_cast<NoteView&>(note)=NoteView{};
+    note.anchor=note.caret=note.text.size();
+    note.bending.rest=note.restCurvature;
+    PaperBending::Snap(note.bending);
+    const POINT center=note.center;
+    const int canvas=CanvasFor(note);
+    note.hwnd=CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+        (g_clickThrough ? WS_EX_TRANSPARENT : 0),
+        NOTE_CLASS,L"PaperMess Note",WS_POPUP,
+        center.x-canvas/2,center.y-canvas/2,canvas,canvas,
+        nullptr,nullptr,g_instance,&note);
+    if (!note.hwnd) return false;
+    note.shadow=CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        L"STATIC",L"PaperMess Shadow",WS_POPUP,
+        center.x-canvas/2,center.y-canvas/2,canvas,canvas,
+        nullptr,nullptr,g_instance,nullptr);
+    if (!note.shadow) {
+        DestroyWindow(note.hwnd);
+        return false;
+    }
+    if (!g_hidden) {
+        ShowWindow(note.hwnd,SW_SHOWNOACTIVATE);
+        ShowWindow(note.shadow,SW_SHOWNOACTIVATE);
+    }
+    if (!RenderNote(note)) {
+        DestroyWindow(note.hwnd);
+        return false;
+    }
+    return true;
+}
+
 bool CreateNoteWindow(std::unique_ptr<Note> note, POINT center)
 {
-    int canvas = CanvasFor(*note);
-
-    note->hwnd = CreateWindowExW(
-        WS_EX_LAYERED |
-        WS_EX_TOPMOST |
-        WS_EX_TOOLWINDOW |
-        (g_clickThrough ? WS_EX_TRANSPARENT : 0),
-        NOTE_CLASS,
-        L"PaperMess Note",
-        WS_POPUP,
-        center.x - canvas / 2,
-        center.y - canvas / 2,
-        canvas,
-        canvas,
-        nullptr,
-        nullptr,
-        g_instance,
-        note.get()
-    );
-
-    if (!note->hwnd)
-    {
-        MessageBoxW(
-            nullptr,
-            L"Unable to create note.",
-            L"PaperMess",
-            MB_OK | MB_ICONERROR
-        );
-        return false;
-    }
-
-    note->shadow = CreateWindowExW(
-        WS_EX_LAYERED |
-        WS_EX_TOPMOST |
-        WS_EX_TOOLWINDOW |
-        WS_EX_TRANSPARENT |
-        WS_EX_NOACTIVATE,
-        L"STATIC",
-        L"PaperMess Shadow",
-        WS_POPUP,
-        center.x - canvas / 2,
-        center.y - canvas / 2,
-        canvas,
-        canvas,
-        nullptr,
-        nullptr,
-        g_instance,
-        nullptr
-    );
-
-    if (!note->shadow)
-    {
-        DestroyWindow(note->hwnd);
-
-        MessageBoxW(
-            nullptr,
-            L"Unable to create shadow window.",
-            L"PaperMess",
-            MB_OK | MB_ICONERROR
-        );
-        return false;
-    }
-
-    HWND hwnd = note->hwnd;
-    HWND shadow = note->shadow;
-
+    note->center=center;
     g_notes.push_back(std::move(note));
-
-    if (!g_hidden)
-    {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        ShowWindow(shadow, SW_SHOWNOACTIVATE);
-    }
-
-    if (!RenderNote(*g_notes.back())) {
-        DestroyWindow(g_notes.back()->hwnd);
-        g_notes.pop_back();
+    if (!AttachNoteView(*g_notes.back())) {
+        // Do not destroy the entity while a failed window still references it.
+        if (!g_notes.back()->hwnd && !g_notes.back()->shadow) g_notes.pop_back();
+        MessageBoxW(nullptr,L"Unable to create note view.",L"PaperMess",MB_OK|MB_ICONERROR);
         return false;
     }
     return true;
@@ -1351,7 +1356,10 @@ void DeleteNote(Note* note)
     if (g_formatTarget == note)
         HideFormatPanel();
 
-    DestroyWindow((*it)->hwnd);
+    if (!DetachNoteView(**it)) {
+        OutputDebugStringW(L"PaperMess: unable to detach note; delete canceled.\n");
+        return;
+    }
     g_notes.erase(it);
 }
 
@@ -1462,13 +1470,13 @@ inline bool Capture(Workspace& ws){
     if(ordered.size()!=g_notes.size())return false;
     ws.reserve(ordered.size());
     for(auto it=ordered.rbegin();it!=ordered.rend();++it){
-        const Note& n=**it;RECT bounds{};if(!GetWindowRect(n.hwnd,&bounds))return false;
+        Note& n=**it;if(!SnapshotNoteView(n))return false;
         Record r;
-        r.x=int32_t((int64_t(bounds.left)+bounds.right)/2);r.y=int32_t((int64_t(bounds.top)+bounds.bottom)/2);
+        r.x=int32_t(n.center.x);r.y=int32_t(n.center.y);
         r.width=n.width;r.height=n.height;r.color=n.colorIndex;r.hAlign=n.horizontalAlign;r.vAlign=n.verticalAlign;
         r.base=ToStyle(RichText::Default(n));r.angle=std::remainder(n.angle,2.0*PAPER_PI);
         // A note in flight saves its original resting curvature, never a transient bend.
-        r.rest=n.peel.stage==PaperPeel::Stage::Attached?n.bending.rest:n.peel.savedRest;
+        r.rest=n.restCurvature;
         r.text.assign(n.text.begin(),n.text.end());
         r.styles.reserve(n.text.size());r.paragraphs.reserve(n.text.size()+1);
         for(size_t i=0;i<n.text.size();++i)r.styles.push_back(ToStyle(RichText::At(n,i)));
@@ -1498,7 +1506,7 @@ inline bool Restore(const Workspace& ws){
         n->width=int(r.width);n->height=int(r.height);n->colorIndex=int(r.color);
         n->horizontalAlign=int(r.hAlign);n->verticalAlign=int(r.vAlign);
         n->fontSize=int(r.base.size);n->fontIndex=int(r.base.face);n->inkColor=COLORREF(r.base.ink);
-        n->angle=r.angle;n->bending.rest=r.rest;PaperBending::Snap(n->bending);
+        n->angle=r.angle;n->restCurvature=r.rest;
         n->text.assign(r.text.begin(),r.text.end());n->anchor=n->caret=n->text.size();
         for(auto& s:r.styles)n->richStyles.push_back(FromStyle(s));
         for(auto a:r.paragraphs)n->paragraphStyles.push_back(int(a));
@@ -1541,6 +1549,50 @@ bool SaveWorkspace()
     if(!PaperPersistence::AtomicWrite(dir/L"workspace.pmws",bytes))return false;
     lastGood=std::move(bytes);repair=false;return true;
 }
+// Exercise the view lifecycle without opening or writing the real workspace.
+int RunViewLifecycleTest()
+{
+    using namespace PaperPersistence;
+    std::error_code ec;std::filesystem::create_directories(L"outputs",ec);
+    if(ec)return 2;
+    std::ofstream out(std::filesystem::path(L"outputs/view_lifecycle_test.csv"),std::ios::trunc);
+    if(!out)return 2;
+    out<<"cycle,entity_count,detached,old_windows_gone,model_preserved,reattached,snapshot_equal,user_after_detach,gdi_after_detach,status\n";
+    g_clickThrough=true;
+    auto n=std::make_unique<Note>();
+    n->text=L"PaperMess lifecycle \u0e17\u0e14\u0e2a\u0e2d\u0e1a\nSecond line";
+    n->width=320;n->height=244;n->colorIndex=2;n->angle=.31;n->restCurvature=.45;
+    n->fontSize=16;n->horizontalAlign=1;n->verticalAlign=2;
+    RichText::Sync(*n);n->richStyles[0]={23,1,RGB(10,20,30)};
+    RECT work{};if(!SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0))return 3;
+    if(!CreateNoteWindow(std::move(n),POINT{(work.left+work.right)/2,(work.top+work.bottom)/2}))return 3;
+    Note* entity=g_notes.front().get();
+    Workspace initial;Bytes expected;
+    if(!WorkspaceStore::Capture(initial)||!Encode(initial,expected))return 3;
+    bool all=true;
+    for(int cycle=1;cycle<=20 && all;++cycle){
+        HWND oldNote=entity->hwnd,oldShadow=entity->shadow;
+        const NoteData before=static_cast<const NoteData&>(*entity);
+        const bool detached=DetachNoteView(*entity);
+        const bool gone=detached&&!entity->hwnd&&!entity->shadow&&!IsWindow(oldNote)&&!IsWindow(oldShadow)&&entity->bendingClock==0;
+        const bool preserved=g_notes.size()==1&&g_notes.front().get()==entity&&
+            entity->text==before.text&&entity->richStyles==before.richStyles&&entity->paragraphStyles==before.paragraphStyles&&
+            entity->width==before.width&&entity->height==before.height&&entity->angle==before.angle&&
+            entity->restCurvature==before.restCurvature&&entity->center.x==before.center.x&&entity->center.y==before.center.y;
+        const auto resources=PaperBenchmark::Sample();
+        const bool attached=gone&&AttachNoteView(*entity)&&IsWindow(entity->hwnd)&&IsWindow(entity->shadow);
+        Workspace restored;Bytes after;
+        const bool equal=attached&&WorkspaceStore::Capture(restored)&&Encode(restored,after)&&after==expected;
+        all=detached&&gone&&preserved&&attached&&equal;
+        out<<cycle<<','<<g_notes.size()<<','<<detached<<','<<gone<<','<<preserved<<','<<attached<<','<<equal<<','
+           <<resources.user<<','<<resources.gdi<<','<<(all?"ok":"failed")<<'\n';out.flush();
+        if(!PaperBenchmark::Pump())all=false;
+    }
+    if(entity->hwnd)DetachNoteView(*entity);
+    g_notes.clear();
+    return all&&out?0:4;
+}
+
 // Isolated synthetic workspace. Never calls WorkspaceStore::Start or SaveWorkspace.
 int RunPerformanceBaseline()
 {
@@ -1737,9 +1789,11 @@ int WINAPI wWinMain(
     const auto first = args.find_first_not_of(L" \t\r\n");
     const auto last = args.find_last_not_of(L" \t\r\n");
 
-    if (first != std::wstring::npos &&
-        args.substr(first, last-first+1) == L"--benchmark")
-        return RunPerformanceBaseline();
+    if (first != std::wstring::npos) {
+        const auto mode=args.substr(first,last-first+1);
+        if (mode==L"--benchmark") return RunPerformanceBaseline();
+        if (mode==L"--view-lifecycle-test") return RunViewLifecycleTest();
+    }
 
     HWND controller = CreateWindowExW(
         0,
