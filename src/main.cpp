@@ -110,6 +110,8 @@ struct NoteData
     int horizontalAlign = 0;
     int verticalAlign = 0;
     POINT center{};
+    // Session-only display intent; durable storage arrives with folders.
+    bool wantsView = true;
     double angle = 0.0;
     double restCurvature = 0.0;
 };
@@ -1246,7 +1248,8 @@ LRESULT CALLBACK NoteProc(
 // Synchronize the durable model before releasing its presentation.
 bool SnapshotNoteView(Note& note)
 {
-    if (!note.hwnd || !IsWindow(note.hwnd)) return false;
+    if (!note.hwnd) return !note.shadow; // NoteData is authoritative while detached.
+    if (!IsWindow(note.hwnd)) return false;
     RECT bounds{};
     if (!GetWindowRect(note.hwnd,&bounds)) return false;
     note.center={LONG((int64_t(bounds.left)+bounds.right)/2),
@@ -1313,6 +1316,7 @@ bool CreateNoteWindow(std::unique_ptr<Note> note, POINT center)
 {
     note->center=center;
     g_notes.push_back(std::move(note));
+    if (g_hidden || !g_notes.back()->wantsView) return true;
     if (!AttachNoteView(*g_notes.back())) {
         // Do not destroy the entity while a failed window still references it.
         if (!g_notes.back()->hwnd && !g_notes.back()->shadow) g_notes.pop_back();
@@ -1367,36 +1371,73 @@ void DeleteNote(Note* note)
 // Global controls
 // --------------------------------------------------
 
-void ToggleVisibility()
+// Preserve detached registry slots; replace live slots with actual bottom-to-top
+// window order. Detached entities never participate in Win32 enumeration.
+bool OrderedNotes(std::vector<Note*>& ordered)
 {
-    g_hidden = !g_hidden;
-
-    if (GetCapture())
-        ReleaseCapture();
-
-    if (g_hidden)
-        HideFormatPanel();
-
-    for (auto& note : g_notes)
-    {
-        note->dragging = false;
-        note->rotating = false;
-        note->resizing = false;
-
-        if (g_hidden)
-        {
-            PaperPeel::Cancel(note->peel, note->bending);
-            StopBendingTimer(*note);
-            ShowWindow(note->hwnd, SW_HIDE);
-            ShowWindow(note->shadow, SW_HIDE);
+    std::vector<Note*> live;
+    size_t expected=0;
+    for (const auto& n:g_notes) if(n->hwnd) ++expected;
+    if (expected) {
+        for (HWND h=GetTopWindow(nullptr);h;h=GetWindow(h,GW_HWNDNEXT)) {
+            auto it=std::find_if(g_notes.begin(),g_notes.end(),[&](const auto& n){return n->hwnd==h;});
+            if(it!=g_notes.end()) live.push_back(it->get());
         }
-        else
-        {
-            ShowWindow(note->hwnd, SW_SHOWNOACTIVATE);
-            ShowWindow(note->shadow, SW_SHOWNOACTIVATE);
-            RenderAndSync(*note);
+        if(live.size()!=expected) return false;
+        std::reverse(live.begin(),live.end());
+    }
+    ordered.clear();ordered.reserve(g_notes.size());size_t i=0;
+    for(const auto& n:g_notes) ordered.push_back(n->hwnd?live[i++]:n.get());
+    return true;
+}
+
+bool RememberNoteOrder()
+{
+    std::vector<Note*> ordered;
+    if(!OrderedNotes(ordered)) return false;
+    for(size_t i=0;i<ordered.size();++i) {
+        auto it=std::find_if(g_notes.begin()+i,g_notes.end(),[&](const auto& n){return n.get()==ordered[i];});
+        if(it==g_notes.end()) return false;
+        std::iter_swap(g_notes.begin()+i,it);
+    }
+    return true;
+}
+
+bool SetWorkspaceHidden(bool hidden)
+{
+    if(GetCapture()) ReleaseCapture();
+    if(g_activeEditor) EndInlineEdit(*g_activeEditor);
+    HideFormatPanel();
+    if(hidden && !RememberNoteOrder()) return false;
+    g_hidden=hidden;
+    bool ok=true;
+    for(auto& n:g_notes) {
+        if(hidden) {
+            if(!DetachNoteView(*n)) {
+                // Keep the entity and hide a failed live view rather than lose data.
+                ok=false;
+                if(n->hwnd) {
+                    PaperPeel::Cancel(n->peel,n->bending);
+                    StopBendingTimer(*n);
+                    ShowWindow(n->hwnd,SW_HIDE);
+                }
+                if(n->shadow) ShowWindow(n->shadow,SW_HIDE);
+            }
+        } else if(n->wantsView) {
+            if(!n->hwnd && !AttachNoteView(*n)) {ok=false;continue;}
+            if(!n->hwnd || !n->shadow) {ok=false;continue;}
+            ShowWindow(n->hwnd,SW_SHOWNOACTIVATE);
+            ShowWindow(n->shadow,SW_SHOWNOACTIVATE);
+            BringNoteToFront(*n);
         }
     }
+    return ok;
+}
+
+void ToggleVisibility()
+{
+    if(!SetWorkspaceHidden(!g_hidden))
+        MessageBoxW(nullptr,L"Some note views could not be changed. Note data was retained.",L"PaperMess",MB_OK|MB_ICONWARNING);
 }
 
 void ToggleClickThrough()
@@ -1410,6 +1451,7 @@ void ToggleClickThrough()
 
     for (auto& note : g_notes)
     {
+        if (!note->hwnd) continue;
         note->dragging = false;
         note->rotating = false;
         note->resizing = false;
@@ -1462,14 +1504,9 @@ inline Style ToStyle(NoteStyle s){return {uint32_t(s.size),uint32_t(s.face),uint
 inline NoteStyle FromStyle(const Style& s){return {int(s.size),int(s.face),COLORREF(s.ink)};}
 inline bool Capture(Workspace& ws){
     std::vector<Note*> ordered;
-    // Enumerate real window stacking, ignoring shadow and settings windows.
-    for(HWND h=GetTopWindow(nullptr);h;h=GetWindow(h,GW_HWNDNEXT)){
-        auto it=std::find_if(g_notes.begin(),g_notes.end(),[&](const auto& n){return n->hwnd==h;});
-        if(it!=g_notes.end())ordered.push_back(it->get());
-    }
-    if(ordered.size()!=g_notes.size())return false;
+    if(!OrderedNotes(ordered)) return false;
     ws.reserve(ordered.size());
-    for(auto it=ordered.rbegin();it!=ordered.rend();++it){
+    for(auto it=ordered.begin();it!=ordered.end();++it){
         Note& n=**it;if(!SnapshotNoteView(n))return false;
         Record r;
         r.x=int32_t(n.center.x);r.y=int32_t(n.center.y);
@@ -1590,6 +1627,57 @@ int RunViewLifecycleTest()
     }
     if(entity->hwnd)DetachNoteView(*entity);
     g_notes.clear();
+    return all&&out?0:4;
+}
+
+// Synthetic lazy-allocation gate. No production workspace I/O.
+int RunLazyResourceTest()
+{
+    using namespace PaperPersistence;
+    using namespace PaperBenchmark;
+    std::error_code ec;std::filesystem::create_directories(L"outputs",ec);
+    if(ec)return 2;
+    std::ofstream out(std::filesystem::path(L"outputs/lazy_resource_test.csv"),std::ios::trunc);
+    if(!out)return 2;
+    out<<"entities,cycle,phase,attached,shadow_windows,user_handles,gdi_handles,working_mib,private_mib,snapshot_equal,no_detached_timers,status\n";
+    g_clickThrough=true;
+    RECT work{};if(!SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0))return 3;
+    bool all=true;
+    for(int count:{100,500}) {
+        for(int i=0;i<count;++i){
+            auto n=std::make_unique<Note>();
+            n->text=L"Synthetic note "+std::to_wstring(i)+L"\nSecond line";
+            n->colorIndex=i%COLOR_COUNT;n->angle=(i%5-2)*.06;
+            n->center={LONG((int64_t(work.left)+work.right)/2+(i%5)*12),LONG((int64_t(work.top)+work.bottom)/2)};
+            n->wantsView=i<5;RichText::Sync(*n);
+            g_notes.push_back(std::move(n));
+        }
+        Workspace initial;Bytes expected;
+        if(!WorkspaceStore::Capture(initial)||!Encode(initial,expected))return 3;
+        auto row=[&](int cycle,const char* name,int expectedViews,bool operation){
+            int views=0,shadows=0;bool timers=true;
+            for(const auto& n:g_notes){
+                if(n->hwnd&&IsWindow(n->hwnd))++views;
+                if(n->shadow&&IsWindow(n->shadow))++shadows;
+                if(!n->hwnd&&(n->shadow||n->bendingClock||n->bending.active))timers=false;
+            }
+            Workspace ws;Bytes bytes;const bool equal=WorkspaceStore::Capture(ws)&&Encode(ws,bytes)&&bytes==expected;
+            const auto r=Sample();
+            const bool ok=operation&&int(g_notes.size())==count&&views==expectedViews&&shadows==expectedViews&&equal&&timers&&r.valid;
+            out<<count<<','<<cycle<<','<<name<<','<<views<<','<<shadows<<','<<r.user<<','<<r.gdi<<','<<r.workingMiB<<','<<r.privateMiB<<','<<equal<<','<<timers<<','<<(ok?"ok":"failed")<<'\n';out.flush();
+            return ok&&bool(out);
+        };
+        all=row(0,"data_only",0,true);
+        if(all)all=row(0,"show_five",5,SetWorkspaceHidden(false)&&Wait(200));
+        for(int cycle=1;cycle<=3&&all;++cycle){
+            all=row(cycle,"hidden",0,SetWorkspaceHidden(true)&&Wait(200));
+            if(all)all=row(cycle,"restored",5,SetWorkspaceHidden(false)&&Wait(200));
+        }
+        if(all)all=row(4,"final_hidden",0,SetWorkspaceHidden(true)&&Wait(200));
+        for(auto& n:g_notes)if(n->hwnd)DetachNoteView(*n);
+        g_notes.clear();g_hidden=false;
+        if(!all)break;
+    }
     return all&&out?0:4;
 }
 
@@ -1793,6 +1881,7 @@ int WINAPI wWinMain(
         const auto mode=args.substr(first,last-first+1);
         if (mode==L"--benchmark") return RunPerformanceBaseline();
         if (mode==L"--view-lifecycle-test") return RunViewLifecycleTest();
+        if (mode==L"--lazy-resource-test") return RunLazyResourceTest();
     }
 
     HWND controller = CreateWindowExW(
