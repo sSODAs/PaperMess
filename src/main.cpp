@@ -19,6 +19,7 @@
 #include "PaperPeel.h"
 #include "PaperFormat.h"
 #include "PaperPersistence.h"
+#include "PaperBenchmark.h"
 
 // --------------------------------------------------
 // Configuration
@@ -311,6 +312,7 @@ void SyncShadow(Note& note)
 
 bool RenderNote(Note& note)
 {
+    PaperBenchmark::Scope perf(PaperBenchmark::Kind::Render);
     ClampNoteSize(note);
 
     const int width = note.width;
@@ -494,7 +496,10 @@ void TickBending(Note& note)
     const double dt = (now - note.bendingClock) * 0.001;
     note.bendingClock = now;
     const auto previous = note.bending;
-    PaperPeel::Advance(note.peel, note.bending, dt);
+    {
+        PaperBenchmark::Scope perf(PaperBenchmark::Kind::Physics);
+        PaperPeel::Advance(note.peel, note.bending, dt);
+    }
     if (previous.angle != note.bending.angle || previous.lift != note.bending.lift)
     {
         if (!RenderNote(note))
@@ -1536,6 +1541,88 @@ bool SaveWorkspace()
     if(!PaperPersistence::AtomicWrite(dir/L"workspace.pmws",bytes))return false;
     lastGood=std::move(bytes);repair=false;return true;
 }
+// Isolated synthetic workspace. Never calls WorkspaceStore::Start or SaveWorkspace.
+int RunPerformanceBaseline()
+{
+    using namespace PaperBenchmark;
+    std::ofstream out;
+    if (!Open(out)) return 2;
+    g_clickThrough=true; // Prevent clicks on the synthetic test notes.
+    auto clear=[](){
+        for(auto& n:g_notes)if(IsWindow(n->hwnd))DestroyWindow(n->hwnd);
+        g_notes.clear();
+    };
+    auto phase=[&](int n,const char* name,int active,auto&& work){
+        Begin();const auto start=Clock::now();const auto before=Sample();
+        const bool ok=work();Row(out,n,name,active,start,before,ok);return ok && bool(out);
+    };
+    RECT work{};
+    if(!SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0))return 3;
+    bool ok=phase(0,"initial",0,[&](){return Wait(250);});
+    for(int count:{1,10,25,50,100}){
+        if(!ok)break;
+        ok=phase(count,"create",0,[&](){
+            for(int i=0;i<count;++i){
+                auto n=std::make_unique<Note>();
+                n->colorIndex=i%COLOR_COUNT;
+                n->text=L"PaperMess baseline\nTask: Review notes\nSynthetic workspace";
+                n->angle=(i%5-2)*.06;
+                const LONG w=std::max<LONG>(1,work.right-work.left-320);
+                const LONG h=std::max<LONG>(1,work.bottom-work.top-320);
+                POINT center{work.left+160+(i*137)%w,work.top+160+(i*83)%h};
+                if(!CreateNoteWindow(std::move(n),center)||!Pump())return false;
+            }
+            return true;
+        });
+        if(!ok)break;
+        if(!Wait(500)){ok=false;break;}
+        auto run=[&](int active,double duration){
+            std::vector<RECT> positions(active);
+            for(int i=0;i<active;++i){if(!GetWindowRect(g_notes[i]->hwnd,&positions[i]))return false;ResetDragMotion(*g_notes[i]);}
+            const auto start=Clock::now();double nextMove=0.,nextSave=2000.;
+            while(true){
+                const double elapsed=Millis(Clock::now()-start);
+                if(elapsed>=duration)break;
+                if(!Pump())return false;
+                if(elapsed>=nextMove && active){
+                    nextMove=elapsed+33.;
+                    for(int i=0;i<active;++i){
+                        auto& n=*g_notes[i];RECT previous{};
+                        if(!GetWindowRect(n.hwnd,&previous))return false;
+                        int x=positions[i].left+int(std::lround(36.*std::sin(elapsed*.009+i)));
+                        int y=positions[i].top+int(std::lround(12.*std::sin(elapsed*.007+i)));
+                        if(x==previous.left && y==previous.top)continue;
+                        if(!SetWindowPos(n.hwnd,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE))return false;
+                        ApplyMovePeel(n,double(x)-previous.left,double(y)-previous.top);
+                    }
+                }
+                if(elapsed>=nextSave){
+                    nextSave=elapsed+2000.;
+                    Scope timer(Kind::Snapshot);
+                    PaperPersistence::Workspace ws;PaperPersistence::Bytes bytes;
+                    if(!WorkspaceStore::Capture(ws)||!PaperPersistence::Encode(ws,bytes))return false;
+                }
+                MsgWaitForMultipleObjectsEx(0,nullptr,5,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            }
+            return true;
+        };
+        ok=phase(count,"idle",0,[&](){return run(0,4000.);});
+        if(ok)ok=phase(count,"drag_one",1,[&](){return run(1,5000.);});
+        if(ok)ok=phase(count,"settle_one",1,[&](){FinishPeelGesture(*g_notes[0]);return Wait(3000.);});
+        const int multi=std::min(count,5);
+        if(ok && multi>1)ok=phase(count,"drag_multi",multi,[&](){return run(multi,5000.);});
+        if(ok && multi>1)ok=phase(count,"settle_multi",multi,[&](){for(int i=0;i<multi;++i)FinishPeelGesture(*g_notes[i]);return Wait(3000.);});
+        const bool completed=ok;
+        const bool cleaned=phase(count,"cleanup",0,[&](){clear();return Wait(250.);});
+        ok=completed&&cleaned;
+    }
+    clear();enabled=false;
+    if(g_uiFont){DeleteObject(g_uiFont);g_uiFont=nullptr;}
+    if(g_panelBrush){DeleteObject(g_panelBrush);g_panelBrush=nullptr;}
+    if(g_rotateCursor){DestroyCursor(g_rotateCursor);g_rotateCursor=nullptr;}
+    return ok&&out?0:4;
+}
+
 // --------------------------------------------------
 // Controller
 // --------------------------------------------------
@@ -1611,7 +1698,7 @@ LRESULT CALLBACK ControllerProc(
 int WINAPI wWinMain(
     HINSTANCE instance,
     HINSTANCE,
-    PWSTR,
+    PWSTR commandLine,
     int)
 {
     g_instance = instance;
@@ -1645,6 +1732,14 @@ int WINAPI wWinMain(
 
     if (!RegisterClassW(&panelClass))
         return 1;
+
+    const std::wstring args = commandLine ? commandLine : L"";
+    const auto first = args.find_first_not_of(L" \t\r\n");
+    const auto last = args.find_last_not_of(L" \t\r\n");
+
+    if (first != std::wstring::npos &&
+        args.substr(first, last-first+1) == L"--benchmark")
+        return RunPerformanceBaseline();
 
     HWND controller = CreateWindowExW(
         0,
