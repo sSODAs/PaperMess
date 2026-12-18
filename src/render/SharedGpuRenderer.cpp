@@ -2,6 +2,13 @@
 #include "render/PaperMesh.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi1_6.h>
+#include <filesystem>
+#include <fstream>
+#include <chrono>
+#include <cstdlib>
+#include <cwchar>
+#include <string>
 #include <wrl/client.h>
 #include <cstring>
 
@@ -116,6 +123,41 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             }
         };
         Stats counters;
+        // Appends to %LOCALAPPDATA%/PaperMess/gpu.log so a driver reset leaves evidence.
+        void Log(const std::wstring &line)
+        {
+            OutputDebugStringW((L"PaperMess: "+line+L"\n").c_str());
+            const wchar_t *base=_wgetenv(L"LOCALAPPDATA");
+            if(!base)return;
+            std::error_code ec;
+            auto dir=std::filesystem::path(base)/L"PaperMess";
+            std::filesystem::create_directories(dir,ec);
+            auto path=dir/L"gpu.log";
+            if(std::filesystem::exists(path,ec)&&std::filesystem::file_size(path,ec)>256*1024)
+                std::filesystem::remove(path,ec);
+            std::wofstream out(path,std::ios::app);
+            SYSTEMTIME t;GetLocalTime(&t);
+            wchar_t stamp[32];
+            swprintf(stamp,32,L"%04d-%02d-%02d %02d:%02d:%02d ",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
+            out<<stamp<<line<<L"\n";
+        }
+        // A frame approaching the 2 s TDR limit is the signature of an imminent driver reset.
+        struct SlowFrameWatch
+        {
+            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            int canvas;
+            explicit SlowFrameWatch(int n):canvas(n){}
+            ~SlowFrameWatch()
+            {
+                static int reported=0;
+                const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+                if(ms>=500&&reported<20)
+                {
+                    ++reported;
+                    Log(L"slow GPU frame: "+std::to_wstring(ms)+L" ms, canvas "+std::to_wstring(canvas));
+                }
+            }
+        };
         struct Renderer
         {
             bool attempted=false, ready=false;
@@ -153,9 +195,33 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 if(attempted) return ready;
                 attempted=true;
                 const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0};
-                if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_SINGLETHREADED,levels,
-                        UINT(std::size(levels)),D3D11_SDK_VERSION,&device,nullptr,&ctx))) return false;
+                const UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_SINGLETHREADED;
+                // The renderer only composites small textures into layered windows. Prefer
+                // the integrated GPU: it avoids waking/overloading a discrete card (and its
+                // driver) on hybrid laptops. PAPERMESS_GPU=high restores the old behaviour.
+                const wchar_t *pref=_wgetenv(L"PAPERMESS_GPU");
+                const bool high=pref&&_wcsicmp(pref,L"high")==0;
+                std::wstring chosen;
+                ComPtr<IDXGIFactory6> factory;
+                if(!high&&SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+                    for(UINT i=0;!device;++i)
+                    {
+                        ComPtr<IDXGIAdapter1> adapter;
+                        if(FAILED(factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_MINIMUM_POWER,IID_PPV_ARGS(&adapter))))break;
+                        DXGI_ADAPTER_DESC1 d{};adapter->GetDesc1(&d);
+                        if(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
+                        if(SUCCEEDED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,levels,
+                                UINT(std::size(levels)),D3D11_SDK_VERSION,&device,nullptr,&ctx)))
+                            chosen=d.Description;
+                        else {device.Reset();ctx.Reset();}
+                    }
+                if(!device)
+                {
+                    if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,levels,
+                            UINT(std::size(levels)),D3D11_SDK_VERSION,&device,nullptr,&ctx))) return false;
+                    chosen=L"(system default)";
+                }
+                Log(L"D3D11 adapter: "+chosen);
                 ComPtr<ID3DBlob> blob;
                 if(!Compile("MeshVS","vs_4_0",blob)||FAILED(device->CreateVertexShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&meshVS))) return false;
                 const D3D11_INPUT_ELEMENT_DESC elems[]={
@@ -342,7 +408,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         Renderer renderer;
         bool Fail()
         {
-            ++counters.failures;renderer.Disable();
+            ++counters.failures;
+            if(renderer.device)
+            {
+                const HRESULT reason=renderer.device->GetDeviceRemovedReason();
+                wchar_t msg[96];swprintf(msg,96,L"GPU renderer disabled; device removed reason=0x%08lX",static_cast<unsigned long>(reason));
+                Log(msg);
+            }
+            renderer.Disable();
             OutputDebugStringW(L"PaperMess: GPU unavailable; continuing with CPU renderer.\n");
             return false;
         }
@@ -363,6 +436,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                  bool cacheable,bool textureHit,bool reuseShadow)
     {
         if(!Available())return false;
+        SlowFrameWatch watch(n);
         if(!renderer.Frame(note,pixels,n,cacheable,textureHit,reuseShadow,[&](bool shadow)
         {
             if(!renderer.dib.Ensure(screen,n))return false;

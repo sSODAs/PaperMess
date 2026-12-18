@@ -2,6 +2,7 @@
 #include "app/AppContext.h"
 #include <objidl.h>
 #include <gdiplus.h>
+#include <cstdlib>
 #include <cstring>
 
 // Shared Windows-composited UI material. Only chrome uses glass; NoteRenderer's
@@ -49,8 +50,17 @@ namespace AcrylicSurface
         return static_cast<Backend>(reinterpret_cast<INT_PTR>(GetPropW(h, Property)));
     }
     inline bool Active(HWND h) { return Current(h) != Backend::Solid; }
+    // PAPERMESS_ACRYLIC=off  -> no live blur anywhere (solid surfaces).
+    // PAPERMESS_ACRYLIC=all  -> also blur transient popup menus (default: sidebar/panels only).
+    inline bool PolicyIs(const wchar_t *value)
+    {
+        const wchar_t *v = _wgetenv(L"PAPERMESS_ACRYLIC");
+        return v && _wcsicmp(v, value) == 0;
+    }
     inline bool EffectsAllowed()
     {
+        if (PolicyIs(L"off"))
+            return false;
         HIGHCONTRASTW hc{sizeof(hc)};
         if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON))
             return false;
@@ -62,6 +72,11 @@ namespace AcrylicSurface
         BOOL composed = FALSE;
         return SUCCEEDED(DwmIsCompositionEnabled(&composed)) && composed;
     }
+    // Popup menus are created and destroyed on every hover/click and sit on top of
+    // the already-blurred sidebar. Measured on a hybrid GPU laptop, stacking live
+    // acrylic like this roughly halves DWM frame rate and spikes frames to 250 ms,
+    // which is where the driver stalls were reported. Keep menus solid by default.
+    inline bool MenuGlassAllowed() { return EffectsAllowed() && PolicyIs(L"all"); }
     inline void Clear(HWND h)
     {
         const auto mode = Current(h);
