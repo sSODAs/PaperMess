@@ -3,6 +3,7 @@
 #include "render/SharedGpuRenderer.h"
 #include "workspace/WorkspaceStore.h"
 #include "ui/ModernPanel.h"
+#include "windows/Registry.h"
 LRESULT CALLBACK ControllerProc(
     HWND hwnd,
     UINT message,
@@ -170,6 +171,13 @@ int WINAPI wWinMain(
     if (!instanceHandle) return 1;
     struct InstanceGuard { HANDLE h; ~InstanceGuard(){ CloseHandle(h); } } instanceGuard{instanceHandle};
     if (mutexError == ERROR_ALREADY_EXISTS) return 0;
+
+    // Start with Windows. Only the real instance gets here (tests and duplicate
+    // launches returned above). Re-registering also repairs a stale path after the
+    // exe is moved. A user who turned it off in Task Manager stays off: that choice
+    // lives in StartupApproved, which this does not touch.
+    if (!StartupRegistration::IsEnabled() && !StartupRegistration::Enable())
+        OutputDebugStringW(L"PaperMess: could not register for startup.\n");
 
     HWND controller = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

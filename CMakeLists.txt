@@ -17,6 +17,7 @@ add_executable(PaperMess WIN32
     src/ui/PaperSidebar.cpp
     src/ui/AcrylicMenu.cpp
     src/diagnostics/Diagnostics.cpp
+    src/windows/Registry.cpp
 )
 
 target_include_directories(PaperMess PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
