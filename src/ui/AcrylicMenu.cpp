@@ -185,7 +185,7 @@ namespace AcrylicMenu
             hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,name,L"PaperMess menu",WS_POPUP,
                                  x,y,width,height,owner,nullptr,g_instance,this);
             if(!hwnd)return false;
-            AcrylicSurface::NoChrome(hwnd);AcrylicSurface::Apply(hwnd);
+            AcrylicSurface::NoChrome(hwnd);if(AcrylicSurface::MenuGlassAllowed())AcrylicSurface::Apply(hwnd);
             HRGN clip=CreateRoundRectRgn(0,0,width+1,height+1,18,18);
             if(clip&&!SetWindowRgn(hwnd,clip,FALSE))DeleteObject(clip);
             ShowWindow(hwnd,SW_SHOWNOACTIVATE);UpdateWindow(hwnd);return true;
@@ -218,7 +218,7 @@ namespace AcrylicMenu
                 if(submenu)
                 {
                     q.Step(1);
-                    const bool surface=!AcrylicSurface::EffectsAllowed()||
+                    const bool surface=!AcrylicSurface::MenuGlassAllowed()||
                        (AcrylicSurface::Active(p.hwnd)&&AcrylicSurface::Active(q.hwnd));
                     ok=model&&surface&&q.selected==0&&q.items[0].checked&&q.items[0].id==101&&
                         q.Hit({32,q.Y(0)+10})==0;

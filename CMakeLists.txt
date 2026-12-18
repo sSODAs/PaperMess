@@ -36,6 +36,7 @@ target_link_libraries(PaperMess PRIVATE
     dwrite
     d2d1
     d3d11
+    dxgi
     d3dcompiler
     advapi32
 )

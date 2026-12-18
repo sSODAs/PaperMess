@@ -326,7 +326,9 @@ namespace RichText
         if (!MakeLayout(n, l))
             return false;
         ComPtr<ID2D1DCRenderTarget> target;
-        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        // Software: the result is read back from a GDI DIB anyway, so a hardware
+        // render target only adds a second GPU device/surface per texture build.
+        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                                                   D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
         if (FAILED(drawing->CreateDCRenderTarget(&props, target.GetAddressOf())))
             return false;
