@@ -11,7 +11,7 @@ constexpr double PAPER_PI = 3.14159265358979323846;
 namespace PaperRotation
 {
     inline uint32_t ReadPixel(
-        const uint32_t* pixels,
+        const uint32_t *pixels,
         int width,
         int height,
         int x,
@@ -25,7 +25,7 @@ namespace PaperRotation
     }
 
     inline uint32_t SampleBilinear(
-        const uint32_t* pixels,
+        const uint32_t *pixels,
         int width,
         int height,
         double x,
@@ -41,9 +41,9 @@ namespace PaperRotation
         double fx = x - x0;
         double fy = y - y0;
 
-        uint32_t p00 = ReadPixel(pixels, width, height, x0,     y0);
+        uint32_t p00 = ReadPixel(pixels, width, height, x0, y0);
         uint32_t p10 = ReadPixel(pixels, width, height, x0 + 1, y0);
-        uint32_t p01 = ReadPixel(pixels, width, height, x0,     y0 + 1);
+        uint32_t p01 = ReadPixel(pixels, width, height, x0, y0 + 1);
         uint32_t p11 = ReadPixel(pixels, width, height, x0 + 1, y0 + 1);
 
         double w00 = (1.0 - fx) * (1.0 - fy);
@@ -68,10 +68,10 @@ namespace PaperRotation
     }
 
     inline void Rotate(
-        const uint32_t* source,
+        const uint32_t *source,
         int width,
         int height,
-        uint32_t* output,
+        uint32_t *output,
         double angle,
         int canvas)
     {
@@ -110,12 +110,12 @@ namespace PaperRotation
     inline bool Present(
         HWND hwnd,
         HDC screenDC,
-        const uint32_t* source,
+        const uint32_t *source,
         int width,
         int height,
         double angle,
         int canvas = PAPER_CANVAS,
-        POINT* destination = nullptr)
+        POINT *destination = nullptr)
     {
         HDC dc = CreateCompatibleDC(screenDC);
 
@@ -130,7 +130,7 @@ namespace PaperRotation
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
 
-        void* bits = nullptr;
+        void *bits = nullptr;
 
         HBITMAP bitmap = CreateDIBSection(
             screenDC,
@@ -138,12 +138,12 @@ namespace PaperRotation
             DIB_RGB_COLORS,
             &bits,
             nullptr,
-            0
-        );
+            0);
 
         if (!bitmap || !bits)
         {
-            if (bitmap) DeleteObject(bitmap);
+            if (bitmap)
+                DeleteObject(bitmap);
             DeleteDC(dc);
             return false;
         }
@@ -161,13 +161,12 @@ namespace PaperRotation
             source,
             width,
             height,
-            static_cast<uint32_t*>(bits),
+            static_cast<uint32_t *>(bits),
             angle,
-            canvas
-        );
+            canvas);
 
-        SIZE size{ canvas, canvas };
-        POINT origin{ 0, 0 };
+        SIZE size{canvas, canvas};
+        POINT origin{0, 0};
 
         BLENDFUNCTION blend{};
         blend.BlendOp = AC_SRC_OVER;
@@ -183,8 +182,7 @@ namespace PaperRotation
             &origin,
             0,
             &blend,
-            ULW_ALPHA
-        );
+            ULW_ALPHA);
 
         SelectObject(dc, oldBitmap);
         DeleteObject(bitmap);

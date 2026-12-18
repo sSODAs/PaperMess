@@ -24,8 +24,7 @@ namespace PaperMaterial
     {
         double t = std::clamp(
             (value - a) / (b - a),
-            0.0, 1.0
-        );
+            0.0, 1.0);
 
         return t * t * (3.0 - 2.0 * t);
     }
@@ -74,8 +73,7 @@ namespace PaperMaterial
             0.6 * std::sin(v * PAPER_PI * 0.5);
 
         double grain =
-            (Noise(localX, localY) * 2.0 - 1.0)
-            * TEXTURE_STRENGTH;
+            (Noise(localX, localY) * 2.0 - 1.0) * TEXTURE_STRENGTH;
 
         double edge = 0.0;
 
@@ -100,10 +98,7 @@ namespace PaperMaterial
                     std::clamp(
                         c + shade,
                         0.0,
-                        255.0
-                    )
-                )
-            );
+                        255.0)));
         };
 
         uint32_t r = channel((base >> 16) & 255u);
@@ -126,12 +121,11 @@ namespace PaperMaterial
         double dy = std::abs(y) - halfHeight;
 
         return std::hypot(
-            std::max(dx, 0.0),
-            std::max(dy, 0.0)
-        ) + std::min(
-            std::max(dx, dy),
-            0.0
-        );
+                   std::max(dx, 0.0),
+                   std::max(dy, 0.0)) +
+               std::min(
+                   std::max(dx, dy),
+                   0.0);
     }
 
     inline bool RenderShadow(
@@ -142,7 +136,7 @@ namespace PaperMaterial
         int margin,
         double angle,
         int canvas,
-        POINT* destination)
+        POINT *destination)
     {
         if (!hwnd)
             return false;
@@ -175,8 +169,7 @@ namespace PaperMaterial
 
                 double depth = std::clamp(
                     (v + halfH) / (2.0 * halfH),
-                    0.0, 1.0
-                );
+                    0.0, 1.0);
 
                 double opacity =
                     SHADOW_OPACITY *
@@ -187,9 +180,7 @@ namespace PaperMaterial
                 uint32_t a =
                     static_cast<uint32_t>(
                         std::lround(
-                            std::clamp(alpha, 0.0, 1.0) * 255.0
-                        )
-                    );
+                            std::clamp(alpha, 0.0, 1.0) * 255.0));
 
                 pixels[y * N + x] = a << 24;
             }
@@ -203,7 +194,6 @@ namespace PaperMaterial
             N,
             0.0,
             N,
-            destination
-        );
+            destination);
     }
 }
