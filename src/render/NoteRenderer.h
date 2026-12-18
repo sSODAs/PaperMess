@@ -9,6 +9,10 @@ struct PaperTextureKey
     std::vector<int> paragraphs;
     bool editing = false, selectionVisible = false;
     size_t first = 0, last = 0;
+    std::wstring imageFile;
+    unsigned imageResolution = 0;
+    ImageGeometry::Transform imageTransform;
+    bool imageEditing = false;
     bool operator==(const PaperTextureKey &) const = default;
 };
 inline PaperRenderCache::TextureCache<PaperTextureKey, 8> g_textureCache;

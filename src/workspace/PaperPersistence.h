@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <utility>
+#include "model/PaperImageTransform.h"
 
 namespace PaperPersistence
 {
@@ -29,6 +30,8 @@ namespace PaperPersistence
         double angle = 0, rest = 0;
         std::u16string title;
         std::u16string text;
+        std::u16string imageFile;
+        ImageGeometry::Transform imageTransform;
         std::vector<Style> styles;
         std::vector<uint32_t> paragraphs;
         bool operator==(const Record &) const = default;
@@ -83,9 +86,19 @@ namespace PaperPersistence
                 return false;
         return true;
     }
+    inline bool ValidImageFile(const std::u16string &s)
+    {
+        if (s.empty()) return true;
+        if (s.size() > 128 || s.front() != u'{' || s.find(u'}') == s.npos) return false;
+        for (char16_t c : s)
+            if (!(c >= u'0' && c <= u'9') && !(c >= u'a' && c <= u'z') &&
+                !(c >= u'A' && c <= u'Z') && c != u'{' && c != u'}' && c != u'-' && c != u'.') return false;
+        return true;
+    }
     inline bool Valid(const Record &r)
     {
-        if (!ValidTitle(r.title))
+        if (!ValidTitle(r.title) || !ValidImageFile(r.imageFile) || !ImageGeometry::Valid(r.imageTransform) ||
+            (r.imageFile.empty() && !r.imageTransform.Automatic()))
             return false;
         if (r.width < 144 || r.width > 624 || r.height < 144 || r.height > 624 || (r.width & 1) || (r.height & 1) || r.color >= 5 || r.hAlign > 3 || r.vAlign > 2 || !ValidStyle(r.base) || !std::isfinite(r.angle) || std::abs(r.angle) > 3.141593 || !std::isfinite(r.rest) || r.rest < 0 || r.rest > 0.8 || r.text.size() > MAX_TEXT || r.styles.size() != r.text.size() || r.paragraphs.size() != r.text.size() + 1)
             return false;
@@ -102,7 +115,7 @@ namespace PaperPersistence
         if (ws.size() > MAX_NOTES || !ValidFolders(ws.folders))
             return false;
         Bytes b{'P', 'M', 'S', 'W'};
-        Put32(b, 6);
+        Put32(b, 8);
         Put32(b, uint32_t(ws.size()));
         Put32(b, uint32_t(ws.folders.size()));
         for (const auto &f : ws.folders)
@@ -150,6 +163,16 @@ namespace PaperPersistence
                 style(s);
             for (auto p : r.paragraphs)
                 Put32(b, p);
+            Put32(b, uint32_t(r.imageFile.size()));
+            for (char16_t c : r.imageFile)
+            {
+                b.push_back(uint8_t(c));
+                b.push_back(uint8_t(c >> 8));
+            }
+            Put32(b,std::bit_cast<uint32_t>(r.imageTransform.x));
+            Put32(b,std::bit_cast<uint32_t>(r.imageTransform.y));
+            Put32(b,std::bit_cast<uint32_t>(r.imageTransform.width));
+            Put32(b,std::bit_cast<uint32_t>(r.imageTransform.height));
         }
         if (b.size() + 4 > MAX_FILE)
             return false;
@@ -197,7 +220,7 @@ namespace PaperPersistence
             return false;
         Reader rd{b, 4, b.size() - 4};
         const auto version = rd.U32();
-        if (version < 1 || version > 6)
+        if (version < 1 || version > 8)
             return false;
         auto count = rd.U32();
         if (count > MAX_NOTES)
@@ -278,6 +301,19 @@ namespace PaperPersistence
                 r.styles.push_back(rd.ReadStyle(version));
             for (uint32_t j = 0; j <= n; ++j)
                 r.paragraphs.push_back(rd.U32());
+            if (version >= 7)
+            {
+                const auto len = rd.U32();
+                if (!rd.ok || len > 128 || size_t(len)*2 > rd.end-rd.at) return false;
+                for (uint32_t j=0;j<len;++j) r.imageFile.push_back(char16_t(rd.Get(2)));
+            }
+            if (version >= 8)
+            {
+                r.imageTransform.x=std::bit_cast<float>(rd.U32());
+                r.imageTransform.y=std::bit_cast<float>(rd.U32());
+                r.imageTransform.width=std::bit_cast<float>(rd.U32());
+                r.imageTransform.height=std::bit_cast<float>(rd.U32());
+            }
             if (!rd.ok || !Valid(r))
                 return false;
             ws.push_back(std::move(r));

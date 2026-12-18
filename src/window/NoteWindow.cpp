@@ -3,6 +3,8 @@
 #include "render/NoteRenderer.h"
 #include "render/SharedGpuRenderer.h"
 #include "workspace/PaperPersistence.h"
+#include "image/ImageNoteActions.h"
+#include <shellapi.h>
 bool IsLiveNote(Note *note)
 {
     for (const auto &item : g_notes)
@@ -56,7 +58,12 @@ LRESULT CALLBACK NoteProc(
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             HCURSOR cursorHandle = LoadCursorW(nullptr, IDC_ARROW);
-            if (note->editing)
+            if (note->imageEditing)
+            {
+                const auto grip=note->imageGrip==Grip::Outside ? PaperImage::ImageHit(*note,cursor,true) : note->imageGrip;
+                cursorHandle=LoadCursorW(nullptr, grip==Grip::Move ? IDC_SIZEALL : GripCursor(grip,note->angle));
+            }
+            else if (note->editing)
                 cursorHandle = LoadCursorW(nullptr, IDC_IBEAM);
             else if (note->resizing)
                 cursorHandle = LoadCursorW(nullptr, GripCursor(note->resizeGrip, note->angle));
@@ -76,6 +83,10 @@ LRESULT CALLBACK NoteProc(
     }
     case WM_LBUTTONDOWN:
     {
+        if (note->imageEditing)
+        {
+            POINT p{}; GetCursorPos(&p); PaperImage::BeginImageGesture(*note,p); return 0;
+        }
         if (note->editing)
         {
             POINT p{};
@@ -174,6 +185,10 @@ LRESULT CALLBACK NoteProc(
 
     case WM_MOUSEMOVE:
     {
+        if(note->imageEditing)
+        {
+            POINT p{}; GetCursorPos(&p); PaperImage::MoveImageGesture(*note,p); return 0;
+        }
         if (note->selectingText)
         {
             POINT p{};
@@ -290,6 +305,12 @@ LRESULT CALLBACK NoteProc(
 
     case WM_LBUTTONUP:
     {
+        if(note->imageEditing)
+        {
+            PaperImage::FinishImageGesture(*note);
+            if(GetCapture()==hwnd) ReleaseCapture();
+            return 0;
+        }
         const bool storeDrop = note->dragging && SidebarDropCandidate(*note);
         if (note->dragging && !storeDrop)
             WindowAttachments::BindAtDrop(*note);
@@ -314,6 +335,7 @@ LRESULT CALLBACK NoteProc(
 
     case WM_LBUTTONDBLCLK:
     {
+        if(note->imageEditing) return 0;
         if (PaperPeel::Holding(note->peel))
         {
             FinishPeelGesture(*note);
@@ -330,6 +352,9 @@ LRESULT CALLBACK NoteProc(
 
         if (!(wParam & (MK_SHIFT | MK_CONTROL)))
         {
+            POINT imagePoint{}; GetCursorPos(&imagePoint);
+            if(PaperImage::ImageHit(*note,imagePoint,false)==PaperImage::Grip::Move)
+            { PaperImage::BeginImageEdit(*note); return 0; }
             EditNote(*note);
             if (note->editing)
             {
@@ -344,6 +369,7 @@ LRESULT CALLBACK NoteProc(
     }
 
     case WM_CANCELMODE:
+        if(note->imageEditing) { PaperImage::EndImageEdit(*note); return 0; }
         SidebarCancelDrag(*note);
         note->dragging = note->rotating = note->resizing = false;
         note->selectingText = false;
@@ -355,6 +381,7 @@ LRESULT CALLBACK NoteProc(
         return 0;
 
     case WM_CAPTURECHANGED:
+        if(note->imageEditing) { PaperImage::FinishImageGesture(*note); return 0; }
         SidebarCancelDrag(*note);
         ResetDragMotion(*note);
         FinishPeelGesture(*note);
@@ -365,8 +392,27 @@ LRESULT CALLBACK NoteProc(
         RequestDesktopLayout();
         return 0;
 
+    case WM_DROPFILES:
+    {
+        HDROP drop = reinterpret_cast<HDROP>(wParam);
+        struct Finish { HDROP drop; ~Finish() { DragFinish(drop); } } finish{drop};
+        if (g_clickThrough) return 0;
+        const UINT length = DragQueryFileW(drop,0,nullptr,0);
+        if (length)
+        {
+            std::vector<wchar_t> path(length+1);
+            if (DragQueryFileW(drop,0,path.data(),length+1))
+                PaperImage::AddFile(*note,path.data());
+        }
+        return 0;
+    }
     case WM_KEYDOWN:
     {
+        if(note->imageEditing)
+        {
+            if(wParam==VK_ESCAPE || wParam==VK_RETURN) PaperImage::EndImageEdit(*note);
+            return 0;
+        }
         if (!note->editing)
             break;
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -405,7 +451,11 @@ LRESULT CALLBACK NoteProc(
         }
         if (ctrl && !alt && wParam == 'V')
         {
-            PasteNoteText(*note);
+            if (!IsClipboardFormatAvailable(CF_UNICODETEXT) && PaperImage::HasClipboardImage())
+            {
+                if (!(lParam & (1LL << 30))) PaperImage::Paste(*note);
+            }
+            else PasteNoteText(*note);
             return 0;
         }
         if (ctrl && !alt && (wParam == 'C' || wParam == 'X'))
@@ -486,17 +536,35 @@ LRESULT CALLBACK NoteProc(
     }
 
     case WM_KILLFOCUS:
+        if(note->imageEditing) PaperImage::EndImageEdit(*note);
         if (note->editing)
             EndInlineEdit(*note);
         RequestDesktopLayout();
         return 0;
 
     case WM_CONTEXTMENU:
+    {
+        const POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const bool mouseContext = !(p.x == -1 && p.y == -1);
+        const bool imageContext = mouseContext &&
+            PaperImage::ImageHit(*note,p,note->imageEditing) != PaperImage::Grip::Outside;
         FinishPeelGesture(*note);
-        if (GetCapture() == hwnd)
-            ReleaseCapture();
-        ShowFormatPanel(*note);
+        if (imageContext)
+        {
+            PaperImage::FinishImageGesture(*note);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (note->editing) EndInlineEdit(*note);
+            if (g_formatTarget) HideFormatPanel();
+            PaperImage::ShowImageContextMenu(*note,p);
+        }
+        else
+        {
+            if(note->imageEditing) PaperImage::EndImageEdit(*note);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            ShowFormatPanel(*note);
+        }
         return 0;
+    }
 
     case WM_QUERYENDSESSION:
         SaveWorkspace();
@@ -620,6 +688,7 @@ bool AttachNoteView(Note &note)
         nullptr, nullptr, g_instance, &note);
     if (!note.hwnd)
         return false;
+    DragAcceptFiles(note.hwnd, TRUE);
     note.shadow = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
             WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
@@ -839,7 +908,10 @@ void ToggleClickThrough()
         note->resizing = false;
 
         if (g_clickThrough)
+        {
+            PaperImage::EndImageEdit(*note);
             FinishPeelGesture(*note);
+        }
         LONG_PTR style =
             GetWindowLongPtrW(
                 note->hwnd,

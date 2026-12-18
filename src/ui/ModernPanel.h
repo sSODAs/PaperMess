@@ -3,6 +3,7 @@
 #include "text/RichText.h"
 #include "ui/AcrylicSurface.h"
 #include "ui/AcrylicMenu.h"
+#include "image/ImageNoteActions.h"
 #include <objidl.h>
 #include <gdiplus.h>
 #include <windowsx.h>
@@ -51,6 +52,7 @@ namespace ModernPanel
         Done,
         Reset,
         Remove,
+        AddImage,
 
         FontField = 10,
         FontSmaller,
@@ -588,6 +590,15 @@ namespace ModernPanel
 
         Add(Remove, 24, footerY, 36, 36);
 
+        if (n.imageFile.empty())
+            Button(g, AddImage, L"Add Image", 70, footerY, 126, 36, false, Text, White, 13);
+        else
+        {
+            // One attachment per note for now. Replace/remove are image actions.
+            Round(g, 70, footerY, 126, 36, 8, White, Border);
+            Label(g, L"Add Image", 70, footerY, 126, 36, 13, Muted, true);
+        }
+
         // Single Reset action
 
         Round(g, 210, footerY, 70, 36, 6,
@@ -745,6 +756,15 @@ inline void HandlePanelAction(Note &n, int id)
     {
         HideFormatPanel();
         DeleteNote(&n);
+        return;
+    }
+
+    if (id == AddImage)
+    {
+        if (!n.imageFile.empty()) return;
+        Note *target = &n;
+        HideFormatPanel();
+        if (IsLiveNote(target)) PaperImage::PickFile(*target);
         return;
     }
 

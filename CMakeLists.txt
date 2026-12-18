@@ -38,4 +38,7 @@ target_link_libraries(PaperMess PRIVATE
     d3d11
     d3dcompiler
     advapi32
+    windowscodecs
+    ole32
+    shell32
 )

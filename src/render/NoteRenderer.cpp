@@ -1,4 +1,5 @@
 ﻿#include "render/NoteRenderer.h"
+#include "image/ImageTexture.h"
 #include "render/SharedGpuRenderer.h"
 #include "render/PaperMesh.h"
 #include "render/PaperMaterial.h"
@@ -89,7 +90,8 @@ PaperTextureKey TextureKeyFor(Note &note)
     const auto [a, b] = RichText::Selection(note);
     return {note.width, note.height, note.colorIndex, note.horizontalAlign, note.verticalAlign,
             RichText::Default(note), note.text, note.richStyles, note.paragraphStyles,
-            note.editing, selection, selection ? a : 0, selection ? b : 0};
+            note.editing, selection, selection ? a : 0, selection ? b : 0,
+            note.imageFile, PaperImage::Resolution(note), note.imageTransform, note.imageEditing};
 }
 PaperRenderCache::ShadowKey<PaperBending::ROWS> ShadowKeyFor(const Note &note, int canvas)
 {
@@ -142,6 +144,8 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
             pixels[y * width + x] = PaperMaterial::SurfacePixel(paper.body, x, y, width, height, MARGIN);
+    if (!note.imageFile.empty())
+        PaperImage::Composite(note, pixels);
     richOK = RichText::Draw(memoryDC, note, pixels);
     if (!richOK)
     {
@@ -162,6 +166,7 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
         }
     }
     GdiFlush();
+    if (note.imageEditing) PaperImage::DrawEditor(note, pixels);
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
             if (x < MARGIN || y < MARGIN || x >= width - MARGIN || y >= height - MARGIN)

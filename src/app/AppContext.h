@@ -19,6 +19,7 @@
 #include "physics/PaperPeel.h"
 #include "interaction/PaperInteraction.h"
 #include "model/PaperFormat.h"
+#include "model/PaperImageTransform.h"
 #include "render/PaperRotation.h"
 #include "render/PaperRenderCache.h"
 inline constexpr int DEFAULT_WIDTH = 280;
@@ -78,11 +79,15 @@ struct NoteStyle
     bool operator==(const NoteStyle &) const = default;
 };
 
+namespace PaperImage { struct ImageData; }
+
 // Durable note state: no HWND, renderer or active gesture is required.
 struct NoteData
 {
     std::wstring title; // optional sidebar name, independent of body text
     std::wstring text;
+    std::wstring imageFile; // workspace-relative asset filename, empty for text-only notes
+    ImageGeometry::Transform imageTransform;
     std::vector<NoteStyle> richStyles;
     std::vector<int> paragraphStyles;
     int colorIndex = 0;
@@ -108,6 +113,13 @@ struct NoteData
 // Runtime presentation only. Resetting this must not erase NoteData.
 struct NoteView
 {
+    std::shared_ptr<PaperImage::ImageData> imagePreview;
+    unsigned imagePreviewResolution = 0;
+    bool imageEditing = false;
+    PaperInteraction::Grip imageGrip = PaperInteraction::Grip::Outside;
+    ImageGeometry::Rect imageGestureStart;
+    ImageGeometry::Point imagePointerStart;
+    bool imageGestureChanged = false;
     HWND hwnd = nullptr;
     HWND shadow = nullptr;
     bool shadowReady = false;
@@ -147,6 +159,11 @@ struct Note : NoteData, NoteView
     bool targetDestroyed = false, targetRight = false, targetBottom = false;
     double targetOffsetX = 0., targetOffsetY = 0.;
 };
+inline RECT NoteImageRect(const Note &n)
+{
+    const int top = n.text.empty() && !n.editing ? MARGIN + 18 : n.height / 2 + 4;
+    return {MARGIN + 18, top, n.width - MARGIN - 18, n.height - MARGIN - 18};
+}
 inline void TouchNote(Note &n)
 {
     FILETIME ft{}; GetSystemTimeAsFileTime(&ft);

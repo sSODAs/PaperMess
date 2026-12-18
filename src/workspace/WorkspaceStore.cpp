@@ -32,6 +32,8 @@ namespace WorkspaceStore
             r.wantsView = n.wantsView && !n.targetWindow;
             r.floating = n.floating;
             r.title.assign(n.title.begin(), n.title.end());
+            r.imageFile.assign(n.imageFile.begin(), n.imageFile.end());
+            r.imageTransform=n.imageTransform;
             r.modified = n.modified;
             r.x = int32_t(n.center.x);
             r.y = int32_t(n.center.y);
@@ -99,6 +101,8 @@ namespace WorkspaceStore
             n->wantsView = r.wantsView;
             n->floating = r.floating;
             n->title.assign(r.title.begin(), r.title.end());
+            n->imageFile.assign(r.imageFile.begin(), r.imageFile.end());
+            n->imageTransform=r.imageTransform;
             n->text.assign(r.text.begin(), r.text.end());
             n->anchor = n->caret = n->text.size();
             for (auto &s : r.styles)

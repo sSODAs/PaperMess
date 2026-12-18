@@ -1,4 +1,5 @@
-﻿#include "app/AppContext.h"
+﻿#include "diagnostics/ImageTransformTest.h"
+#include "app/AppContext.h"
 #include "render/SharedGpuRenderer.h"
 #include "workspace/WorkspaceStore.h"
 #include "ui/ModernPanel.h"
@@ -142,6 +143,7 @@ int WINAPI wWinMain(
         const auto mode = args.substr(first, last - first + 1);
         automaticStartup = mode == L"--startup";
         if (mode == L"--cpu-renderer") SharedGpu::enabled = false;
+        if (mode == L"--image-transform-test") return RunImageTransformTest();
         if (mode == L"--gpu-render-test") return RunGpuRenderTest();
         if (mode==L"--startup-restore-test") return RunStartupRestoreTest();
         if (mode == L"--benchmark" || mode == L"--benchmark-cache" || mode == L"--benchmark-scheduler")

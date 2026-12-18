@@ -203,7 +203,12 @@ namespace RichText
         return result;
     }
     inline D2D1_COLOR_F Color(COLORREF c) { return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f); }
-    inline RECT TextRect(const Note &n) { return {MARGIN + 18, MARGIN + 22, n.width - MARGIN - 18, n.height - MARGIN - 18}; }
+    inline RECT TextRect(const Note &n)
+    {
+        RECT r{MARGIN + 18, MARGIN + 22, n.width - MARGIN - 18, n.height - MARGIN - 18};
+        if (!n.imageFile.empty()) r.bottom = n.height / 2 - 4;
+        return r;
+    }
     struct Paragraph
     {
         ParagraphRange range;
