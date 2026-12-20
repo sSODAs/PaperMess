@@ -10,7 +10,7 @@
 
 namespace PaperMesh
 {
-    constexpr int COLS = 12;
+    constexpr int COLS = 1;
     constexpr int ROWS = PaperBending::ROWS;
 
     struct Vec2

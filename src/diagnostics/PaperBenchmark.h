@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iomanip>
 #include <vector>
+#include "diagnostics/HardwareMonitor.h"
+#include "render/SharedGpuRenderer.h"
 
 namespace PaperBenchmark
 {
@@ -115,6 +117,7 @@ namespace PaperBenchmark
         }
         return Pump();
     }
+
     inline bool Open(std::ofstream &out, const wchar_t *path = L"outputs/performance_baseline.csv")
     {
         std::error_code ec;
@@ -124,10 +127,18 @@ namespace PaperBenchmark
         out.open(std::filesystem::path(path), std::ios::trunc);
         if (!out)
             return false;
-        out << "notes,phase,requested_active,wall_ms,cpu_machine_pct,cpu_one_core_pct,working_set_mib,private_mib,user_handles,gdi_handles,process_handles,render_calls,render_mean_ms,render_p95_ms,render_max_ms,render_p95_samples,physics_calls,physics_mean_ms,physics_p95_ms,physics_max_ms,snapshot_calls,snapshot_mean_ms,snapshot_p95_ms,metrics_valid,status,texture_hits,texture_misses,shadow_hits,shadow_misses\n";
+        out << "notes,phase,requested_active,wall_ms,cpu_machine_pct,cpu_one_core_pct,working_set_mib,private_mib,user_handles,gdi_handles,process_handles,render_calls,render_mean_ms,render_p95_ms,render_max_ms,render_p95_samples,physics_calls,physics_mean_ms,physics_p95_ms,physics_max_ms,snapshot_calls,snapshot_mean_ms,snapshot_p95_ms,metrics_valid,status,texture_hits,texture_misses,shadow_hits,shadow_misses,"
+               "system_ram_mib,available_ram_mib,"
+               "system_memory_load,"
+               "gpu_local_usage_mib,gpu_local_budget_mib,"
+               "gpu_nonlocal_usage_mib,gpu_nonlocal_budget_mib,"
+               "gpu_local_valid,gpu_nonlocal_valid,"
+               "gpu_readbacks,gpu_presentations,"
+               "gpu_failures,gpu_pins\n";
         out << std::fixed << std::setprecision(4);
         return true;
     }
+
     inline void Begin()
     {
         for (auto &s : stats)
@@ -152,7 +163,50 @@ namespace PaperBenchmark
             if (i == 0)
                 out << ',' << s.samples.size();
         }
-        out << ',' << (before.valid && after.valid ? 1 : 0) << ',' << (ok ? "ok" : "aborted_or_failed") << ',' << textureHits << ',' << textureMisses << ',' << shadowHits << ',' << shadowMisses << '\n';
+        out << ','
+            << (before.valid && after.valid ? 1 : 0)
+            << ','
+            << (ok ? "ok" : "aborted_or_failed")
+            << ',' << textureHits
+            << ','
+            << textureMisses
+            << ','
+            << shadowHits
+            << ','
+            << shadowMisses;
+
+        const auto system = HardwareMonitor::ReadSystem();
+        const auto gpu = SharedGpu::QueryMemory();
+        const auto gpuStats = SharedGpu::GetStats();
+
+        out << ','
+            << HardwareMonitor::ToMiB(system.totalRam)
+            << ','
+            << HardwareMonitor::ToMiB(system.availableRam)
+            << ','
+            << system.memoryLoad
+            << ','
+            << HardwareMonitor::ToMiB(gpu.localUsage)
+            << ','
+            << HardwareMonitor::ToMiB(gpu.localBudget)
+            << ','
+            << HardwareMonitor::ToMiB(gpu.nonLocalUsage)
+            << ','
+            << HardwareMonitor::ToMiB(gpu.nonLocalBudget)
+            << ','
+            << gpu.localValid
+            << ','
+            << gpu.nonLocalValid
+            << ','
+            << gpuStats.readbacks
+            << ','
+            << gpuStats.presentations
+            << ','
+            << gpuStats.failures
+            << ','
+            << gpuStats.pins
+            << '\n';
+
         out.flush();
     }
 } // namespace PaperBenchmark

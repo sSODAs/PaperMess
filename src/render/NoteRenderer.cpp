@@ -44,39 +44,10 @@ void ClampNoteSize(Note &note)
 // Shadow sync
 // --------------------------------------------------
 
-void SyncShadow(Note &note)
+void SyncShadow(Note &)
 {
-    if (g_layerPairUpdate || !note.shadow || !note.hwnd)
-        return;
-
-    if (!note.shadowReady ||
-        !IsWindowVisible(note.hwnd))
-    {
-        if (IsWindowVisible(note.shadow))
-            ShowWindow(note.shadow, SW_HIDE);
-        return;
-    }
-
-    RECT bounds{};
-
-    if (!GetWindowRect(note.hwnd, &bounds))
-        return;
-
-    RECT shadowBounds{};
-    if (GetWindowRect(note.shadow, &shadowBounds) && EqualRect(&bounds, &shadowBounds) &&
-        IsWindowVisible(note.shadow) && GetWindow(note.hwnd, GW_HWNDNEXT) == note.shadow &&
-        ((GetWindowLongPtrW(note.hwnd, GWL_EXSTYLE) ^ GetWindowLongPtrW(note.shadow, GWL_EXSTYLE)) & WS_EX_TOPMOST) == 0)
-        return;
-    SetWindowPos(
-        note.shadow,
-        note.hwnd,
-        bounds.left,
-        bounds.top,
-        bounds.right - bounds.left,
-        bounds.bottom - bounds.top,
-        SWP_NOACTIVATE |
-            SWP_NOOWNERZORDER |
-            SWP_SHOWWINDOW);
+    // Shadow is now the back visual inside the same HWND, not a companion
+    // top-level window. No cross-window Z-order or bounds synchronization.
 }
 
 // --------------------------------------------------
@@ -166,7 +137,8 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
         }
     }
     GdiFlush();
-    if (note.imageEditing) PaperImage::DrawEditor(note, pixels);
+    if (note.imageEditing)
+        PaperImage::DrawEditor(note, pixels);
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
             if (x < MARGIN || y < MARGIN || x >= width - MARGIN || y >= height - MARGIN)
@@ -239,27 +211,43 @@ bool RenderNote(Note &note)
         else
             ++PaperBenchmark::shadowMisses;
     }
-    const bool preview = shadowKey.curved && note.bendingClock != 0 && !note.editing && width*height >= 360*360;
+
+    const bool preview = shadowKey.curved && note.bendingClock != 0 && !note.editing && width * height >= 360 * 360;
+
     // Full 4-sample paper coverage on GPU even while animating. The existing
     // CPU preview path remains the safety net if no hardware device is available.
     const bool gpu = SharedGpu::Present(note, screenDC, texture->data(), canvas, &destination,
-                                       texture != &scratch, textureHit, reuse);
+                                        texture != &scratch, textureHit, reuse);
+
     bool result = gpu;
+
     if (!gpu)
     {
-        if (shadowKey.curved)
-            result = PaperMesh::Present(note.hwnd, note.shadow, screenDC, texture->data(), width, height, MARGIN,
-                                        note.bending, note.angle, canvas, &destination, note.shadowReady, reuse, !preview);
-        else
+        if (!SharedGpu::PrepareCpuShadow(note))
         {
-            result = PaperRotation::Present(note.hwnd, screenDC, texture->data(), width, height, note.angle, canvas, &destination);
-            if (result && !reuse)
-                note.shadowReady = PaperMaterial::RenderShadow(note.shadow, screenDC, width, height, MARGIN, note.angle, canvas, &destination);
+            note.shadowStamp.reset();
+            return false;
         }
+        // A single premultiplied-ARGB layered bitmap: paper source-over shadow.
+        // Recalculate the shadow when needed; the CPU fallback never owns a
+        // second HWND or depends on a GPU surface surviving device loss.
+        const auto mesh = PaperMesh::Build(width, height, MARGIN, note.bending, note.angle, canvas);
+        auto paper = PaperMesh::RasterPaper(mesh, texture->data(), width, height, MARGIN, canvas, !preview);
+        const auto shade = PaperMesh::RasterShadow(mesh, canvas);
+        for (size_t i = 0; i < paper.size(); ++i)
+        {
+            const unsigned a = paper[i] >> 24;
+            const unsigned shadowA = shade[i] >> 24;
+            const unsigned behind = (shadowA * (255 - a) + 127) / 255;
+            paper[i] = (paper[i] & 0x00FFFFFFu) | ((a + behind) << 24);
+        }
+        result = PaperRotation::Present(note.hwnd, screenDC, paper.data(),
+                                        canvas, canvas, 0.0, canvas, &destination);
+        note.shadowReady = result;
     }
     if (result)
     {
-        note.previewFrame=preview&&!gpu;
+        note.previewFrame = preview && !gpu;
         if (note.shadowReady)
             note.shadowStamp = shadowKey;
         else

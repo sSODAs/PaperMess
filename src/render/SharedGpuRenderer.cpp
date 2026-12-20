@@ -1,8 +1,12 @@
 ﻿#include "render/SharedGpuRenderer.h"
 #include "render/PaperMesh.h"
 #include <d3d11.h>
+#include <dcomp.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <dxgi1_4.h>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -73,8 +77,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
 }
 )HLSL";
 
-        struct Vertex { float x,y,u,v,light; };
-        struct Params { float geom[4], rot[4], shade[4]; };
+        struct Vertex
+        {
+            float x, y, u, v, light;
+        };
+        struct Params
+        {
+            float geom[4], rot[4], shade[4];
+        };
         struct Target
         {
             ComPtr<ID3D11Texture2D> tex;
@@ -89,78 +99,60 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             ComPtr<ID3D11Texture2D> tex;
             ComPtr<ID3D11ShaderResourceView> srv;
         };
-        struct LayerDib
+        struct CompositionLayer
         {
-            HDC dc = nullptr;
-            HBITMAP bitmap = nullptr;
-            HGDIOBJ old = nullptr;
-            void *bits = nullptr;
-            int capacity = 0;
-            ~LayerDib() { Reset(); }
-            void Reset()
-            {
-                if (dc && old && old != HGDI_ERROR) SelectObject(dc,old);
-                if (bitmap) DeleteObject(bitmap);
-                if (dc) DeleteDC(dc);
-                dc=nullptr;bitmap=nullptr;old=nullptr;bits=nullptr;capacity=0;
-            }
-            bool Ensure(HDC screen,int n)
-            {
-                if(capacity>=n) return true;
-                Reset();
-                dc=CreateCompatibleDC(screen);
-                if(!dc) return false;
-                BITMAPINFO info{};
-                info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-                info.bmiHeader.biWidth=n; info.bmiHeader.biHeight=-n;
-                info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-                info.bmiHeader.biCompression=BI_RGB;
-                bitmap=CreateDIBSection(screen,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-                if(!bitmap||!bits){Reset();return false;}
-                old=SelectObject(dc,bitmap);
-                if(!old||old==HGDI_ERROR){Reset();return false;}
-                capacity=n;return true;
-            }
+            ComPtr<IDCompositionVisual> visual;
+            ComPtr<IDCompositionSurface> surface;
+            int size = 0;
+        };
+        struct PinPresentation
+        {
+            ComPtr<IDCompositionTarget> target;
+            ComPtr<IDCompositionVisual> root;
+            CompositionLayer paper, shadow;
         };
         Stats counters;
         // Appends to %LOCALAPPDATA%/PaperMess/gpu.log so a driver reset leaves evidence.
         void Log(const std::wstring &line)
         {
-            OutputDebugStringW((L"PaperMess: "+line+L"\n").c_str());
-            const wchar_t *base=_wgetenv(L"LOCALAPPDATA");
-            if(!base)return;
+            OutputDebugStringW((L"PaperMess: " + line + L"\n").c_str());
+            const wchar_t *base = _wgetenv(L"LOCALAPPDATA");
+            if (!base)
+                return;
             std::error_code ec;
-            auto dir=std::filesystem::path(base)/L"PaperMess";
-            std::filesystem::create_directories(dir,ec);
-            auto path=dir/L"gpu.log";
-            if(std::filesystem::exists(path,ec)&&std::filesystem::file_size(path,ec)>256*1024)
-                std::filesystem::remove(path,ec);
-            std::wofstream out(path,std::ios::app);
-            SYSTEMTIME t;GetLocalTime(&t);
+            auto dir = std::filesystem::path(base) / L"PaperMess";
+            std::filesystem::create_directories(dir, ec);
+            auto path = dir / L"gpu.log";
+            if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 256 * 1024)
+                std::filesystem::remove(path, ec);
+            std::wofstream out(path, std::ios::app);
+            SYSTEMTIME t;
+            GetLocalTime(&t);
             wchar_t stamp[32];
-            swprintf(stamp,32,L"%04d-%02d-%02d %02d:%02d:%02d ",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
-            out<<stamp<<line<<L"\n";
+            swprintf(stamp, 32, L"%04d-%02d-%02d %02d:%02d:%02d ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            out << stamp << line << L"\n";
         }
         // A frame approaching the 2 s TDR limit is the signature of an imminent driver reset.
         struct SlowFrameWatch
         {
-            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
             int canvas;
-            explicit SlowFrameWatch(int n):canvas(n){}
+            explicit SlowFrameWatch(int n) : canvas(n) {}
             ~SlowFrameWatch()
             {
-                static int reported=0;
-                const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
-                if(ms>=500&&reported<20)
+                static int reported = 0;
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+                if (ms >= 500 && reported < 20)
                 {
                     ++reported;
-                    Log(L"slow GPU frame: "+std::to_wstring(ms)+L" ms, canvas "+std::to_wstring(canvas));
+                    Log(L"slow GPU frame: " + std::to_wstring(ms) + L" ms, canvas " + std::to_wstring(canvas));
                 }
             }
         };
+
         struct Renderer
         {
-            bool attempted=false, ready=false;
+            bool attempted = false, ready = false;
             ComPtr<ID3D11Device> device;
             ComPtr<ID3D11DeviceContext> ctx;
             ComPtr<ID3D11VertexShader> meshVS, screenVS;
@@ -169,250 +161,583 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             ComPtr<ID3D11RasterizerState> raster;
             ComPtr<ID3D11SamplerState> sampler;
             ComPtr<ID3D11Buffer> vertices, constants;
-            std::array<CachedTexture,CacheCapacity> cache{};
-            uint64_t clock=0;
-            int capacity=0;
+            std::array<CachedTexture, CacheCapacity> cache{};
+            uint64_t clock = 0;
+            int capacity = 0;
             Target high, output, maskA, maskB;
             ComPtr<ID3D11Texture2D> staging;
-            LayerDib dib;
+            ComPtr<IDCompositionDevice> composition;
+            std::unordered_map<const Note *, PinPresentation> pins;
+            std::unordered_set<const Note *> failedPins;
+            bool compositionAttempted = false;
 
-            bool Compile(const char *entry,const char *profile,ComPtr<ID3DBlob> &blob)
+            bool InitComposition()
+            {
+                if (compositionAttempted)
+                    return composition != nullptr;
+                compositionAttempted = true;
+                ComPtr<IDXGIDevice> dxgi;
+                const bool ok = SUCCEEDED(device.As(&dxgi)) &&
+                                SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition)));
+                Log(ok ? L"DirectComposition active; no live GPU readback" : L"DirectComposition unavailable; using CPU presentation");
+                return ok;
+            }
+
+            static bool PreparePaper(Note &note, bool)
+            {
+                // Existing paper HWND is already a layered popup. DComp targets
+                // work with that HWND; NOREDIRECTIONBITMAP must not be toggled
+                // after target creation, and UpdateLayeredWindow is restored
+                // by ReleasePin when switching to the CPU backend.
+                return IsWindow(note.hwnd) != FALSE;
+            }
+
+            bool EnsurePin(PinPresentation &pin, HWND hwnd, int n)
+            {
+                if (!pin.target)
+                {
+                    if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
+                        return false;
+                    if (FAILED(composition->CreateTargetForHwnd(hwnd, TRUE, &pin.target)) ||
+                        FAILED(composition->CreateVisual(&pin.root)) ||
+                        FAILED(composition->CreateVisual(&pin.shadow.visual)) ||
+                        FAILED(composition->CreateVisual(&pin.paper.visual)) ||
+                        FAILED(pin.root->AddVisual(pin.shadow.visual.Get(), FALSE, nullptr)) ||
+                        FAILED(pin.root->AddVisual(pin.paper.visual.Get(), TRUE, pin.shadow.visual.Get())) ||
+                        FAILED(pin.target->SetRoot(pin.root.Get())))
+                        return false;
+                }
+                for (CompositionLayer *layer : {&pin.shadow, &pin.paper})
+                {
+                    if (layer->size == n && layer->surface)
+                        continue;
+                    ComPtr<IDCompositionSurface> surface;
+                    if (FAILED(composition->CreateSurface(n, n, Format,
+                          DXGI_ALPHA_MODE_PREMULTIPLIED, &surface)) ||
+                        FAILED(layer->visual->SetContent(surface.Get())))
+                        return false;
+                    layer->surface = std::move(surface);
+                    layer->size = n;
+                }
+                return true;
+            }
+            bool CopyToLayer(CompositionLayer &layer, int n)
+            {
+                POINT offset{};
+                ComPtr<IDXGISurface> surface;
+                if (FAILED(layer.surface->BeginDraw(nullptr, IID_PPV_ARGS(&surface), &offset)))
+                    return false;
+                ComPtr<ID3D11Texture2D> texture;
+                HRESULT hr = surface.As(&texture);
+                if (SUCCEEDED(hr))
+                {
+                    const D3D11_BOX box{0, 0, 0, UINT(n), UINT(n), 1};
+                    ctx->CopySubresourceRegion(texture.Get(), 0, UINT(offset.x), UINT(offset.y), 0, output.tex.Get(), 0, &box);
+                }
+                const HRESULT end = layer.surface->EndDraw();
+                return SUCCEEDED(hr) && SUCCEEDED(end);
+            }
+            static void RestoreLayered(HWND hwnd)
+            {
+                if (!IsWindow(hwnd))
+                    return;
+                const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                // SetLayeredWindowAttributes disables UpdateLayeredWindow until
+                // the layered bit is reset.
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED);
+                SetWindowRgn(hwnd, nullptr, FALSE);
+            }
+
+            static void ReleaseLayer(CompositionLayer &layer)
+            {
+                if (layer.visual)
+                    layer.visual->SetContent(nullptr);
+                layer.surface.Reset();
+                layer.visual.Reset();
+                layer.size = 0;
+            }
+
+            void ReleasePin(const Note *note, bool restore)
+            {
+                auto it = pins.find(note);
+                if (it == pins.end())
+                    return;
+                auto &pin = it->second;
+                if (pin.target)
+                    pin.target->SetRoot(nullptr);
+                if (pin.root)
+                    pin.root->RemoveAllVisuals();
+                ReleaseLayer(pin.paper);
+                ReleaseLayer(pin.shadow);
+                pin.root.Reset();
+                pin.target.Reset();
+                pins.erase(it);
+                if (composition)
+                    composition->Commit();
+                if (restore)
+                    RestoreLayered(note->hwnd);
+            }
+
+            static bool ShapeInput(Note &note, int n)
+            {
+                // WindowFromPoint consults the *native* window region, not only
+                // WM_NCHITTEST. Include both the paper silhouette and the soft
+                // shadow footprint, while excluding empty canvas corners.
+                const auto mesh = PaperMesh::Build(note.width, note.height,
+                                                    MARGIN, note.bending, note.angle, n);
+                constexpr int edge = PaperMesh::ROWS + 1;
+                std::vector<POINT> paper, shadow;
+                paper.reserve(edge * 2);
+                shadow.reserve(edge * 2);
+                const double center = (n - 1) * .5;
+                // CPU/GPU shadow filters have a finite soft border.
+                constexpr double padding = 18.0;
+                for (int j = 0; j < edge * 2; ++j)
+                {
+                    const int row = j < edge ? j : (edge * 2 - 1 - j);
+                    const int column = j < edge ? 0 : PaperMesh::COLS;
+                    const auto &v = mesh.vertices[row * (PaperMesh::COLS + 1) + column];
+                    paper.push_back({LONG(std::lround(v.screen.x)), LONG(std::lround(v.screen.y))});
+                    const double dx = v.shadow.x - center;
+                    const double dy = v.shadow.y - center;
+                    const double length = std::hypot(dx, dy);
+                    const double scale = length > 1.0 ? padding / length : 0.0;
+                    shadow.push_back({LONG(std::lround(v.shadow.x + dx * scale)),
+                                      LONG(std::lround(v.shadow.y + dy * scale))});
+                }
+                HRGN paperRegion = CreatePolygonRgn(paper.data(), int(paper.size()), WINDING);
+                HRGN shadowRegion = CreatePolygonRgn(shadow.data(), int(shadow.size()), WINDING);
+                if (!paperRegion || !shadowRegion)
+                {
+                    if (paperRegion) DeleteObject(paperRegion);
+                    if (shadowRegion) DeleteObject(shadowRegion);
+                    return false;
+                }
+                const int combined = CombineRgn(paperRegion, paperRegion, shadowRegion, RGN_OR);
+                DeleteObject(shadowRegion);
+                if (combined == ERROR)
+                {
+                    DeleteObject(paperRegion);
+                    return false;
+                }
+                // On success Windows owns the HRGN.
+                if (!SetWindowRgn(note.hwnd, paperRegion, TRUE))
+                {
+                    DeleteObject(paperRegion);
+                    return false;
+                }
+                return true;
+            }
+
+            bool Compile(const char *entry, const char *profile, ComPtr<ID3DBlob> &blob)
             {
                 ComPtr<ID3DBlob> error;
-                HRESULT hr=D3DCompile(Shaders,strlen(Shaders),"PaperMess shaders",nullptr,nullptr,
-                                      entry,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&error);
-                if(FAILED(hr)&&error) OutputDebugStringA(static_cast<const char*>(error->GetBufferPointer()));
+                HRESULT hr = D3DCompile(Shaders, strlen(Shaders), "PaperMess shaders", nullptr, nullptr,
+                                        entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &error);
+                if (FAILED(hr) && error)
+                    OutputDebugStringA(static_cast<const char *>(error->GetBufferPointer()));
                 return SUCCEEDED(hr);
             }
-            bool PS(const char *entry,ComPtr<ID3D11PixelShader> &out)
+            bool PS(const char *entry, ComPtr<ID3D11PixelShader> &out)
             {
                 ComPtr<ID3DBlob> blob;
-                return Compile(entry,"ps_4_0",blob)&&
-                    SUCCEEDED(device->CreatePixelShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&out));
+                return Compile(entry, "ps_4_0", blob) &&
+                       SUCCEEDED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out));
             }
             bool Init()
             {
-                if(attempted) return ready;
-                attempted=true;
-                const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0};
-                const UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_SINGLETHREADED;
+                if (attempted)
+                    return ready;
+                attempted = true;
+                const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+                const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
                 // The renderer only composites small textures into layered windows. Prefer
                 // the integrated GPU: it avoids waking/overloading a discrete card (and its
                 // driver) on hybrid laptops. PAPERMESS_GPU=high restores the old behaviour.
-                const wchar_t *pref=_wgetenv(L"PAPERMESS_GPU");
-                const bool high=pref&&_wcsicmp(pref,L"high")==0;
+                const wchar_t *pref = _wgetenv(L"PAPERMESS_GPU");
+                const bool high = pref && _wcsicmp(pref, L"high") == 0;
                 std::wstring chosen;
                 ComPtr<IDXGIFactory6> factory;
-                if(!high&&SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
-                    for(UINT i=0;!device;++i)
+                if (!high && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+                    for (UINT i = 0; !device; ++i)
                     {
                         ComPtr<IDXGIAdapter1> adapter;
-                        if(FAILED(factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_MINIMUM_POWER,IID_PPV_ARGS(&adapter))))break;
-                        DXGI_ADAPTER_DESC1 d{};adapter->GetDesc1(&d);
-                        if(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
-                        if(SUCCEEDED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,levels,
-                                UINT(std::size(levels)),D3D11_SDK_VERSION,&device,nullptr,&ctx)))
-                            chosen=d.Description;
-                        else {device.Reset();ctx.Reset();}
+                        if (FAILED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IID_PPV_ARGS(&adapter))))
+                            break;
+                        DXGI_ADAPTER_DESC1 d{};
+                        adapter->GetDesc1(&d);
+                        if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+                            continue;
+                        if (SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels,
+                                                        UINT(std::size(levels)), D3D11_SDK_VERSION, &device, nullptr, &ctx)))
+                            chosen = d.Description;
+                        else
+                        {
+                            device.Reset();
+                            ctx.Reset();
+                        }
                     }
-                if(!device)
+                if (!device)
                 {
-                    if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,levels,
-                            UINT(std::size(levels)),D3D11_SDK_VERSION,&device,nullptr,&ctx))) return false;
-                    chosen=L"(system default)";
+                    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+                                                 UINT(std::size(levels)), D3D11_SDK_VERSION, &device, nullptr, &ctx)))
+                        return false;
+                    chosen = L"(system default)";
                 }
-                Log(L"D3D11 adapter: "+chosen);
+                Log(L"D3D11 adapter: " + chosen);
                 ComPtr<ID3DBlob> blob;
-                if(!Compile("MeshVS","vs_4_0",blob)||FAILED(device->CreateVertexShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&meshVS))) return false;
-                const D3D11_INPUT_ELEMENT_DESC elems[]={
-                    {"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
-                    {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,8,D3D11_INPUT_PER_VERTEX_DATA,0},
-                    {"TEXCOORD",1,DXGI_FORMAT_R32_FLOAT,0,16,D3D11_INPUT_PER_VERTEX_DATA,0}};
-                if(FAILED(device->CreateInputLayout(elems,UINT(std::size(elems)),blob->GetBufferPointer(),blob->GetBufferSize(),&layout))) return false;
+                if (!Compile("MeshVS", "vs_4_0", blob) || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &meshVS)))
+                    return false;
+                const D3D11_INPUT_ELEMENT_DESC elems[] = {
+                    {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                    {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+                if (FAILED(device->CreateInputLayout(elems, UINT(std::size(elems)), blob->GetBufferPointer(), blob->GetBufferSize(), &layout)))
+                    return false;
                 blob.Reset();
-                if(!Compile("ScreenVS","vs_4_0",blob)||FAILED(device->CreateVertexShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&screenVS))) return false;
-                if(!PS("PaperPS",paperPS)||!PS("MaskPS",maskPS)||!PS("ResolvePS",resolvePS)||
-                   !PS("FlatPS",flatPS)||!PS("FlatShadowPS",flatShadowPS)||!PS("BlurPS",blurPS)) return false;
-                D3D11_RASTERIZER_DESC rs{};rs.FillMode=D3D11_FILL_SOLID;rs.CullMode=D3D11_CULL_NONE;rs.DepthClipEnable=TRUE;
-                if(FAILED(device->CreateRasterizerState(&rs,&raster))) return false;
-                D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-                sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_BORDER;
-                sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
-                if(FAILED(device->CreateSamplerState(&sd,&sampler))) return false;
-                D3D11_BUFFER_DESC bd{};bd.ByteWidth=UINT(sizeof(Vertex)*PaperMesh::COLS*PaperMesh::ROWS*6);
-                bd.Usage=D3D11_USAGE_DYNAMIC;bd.BindFlags=D3D11_BIND_VERTEX_BUFFER;bd.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-                if(FAILED(device->CreateBuffer(&bd,nullptr,&vertices))) return false;
-                bd={};bd.ByteWidth=sizeof(Params);bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-                if(FAILED(device->CreateBuffer(&bd,nullptr,&constants))) return false;
-                ++counters.devices;ready=true;
+                if (!Compile("ScreenVS", "vs_4_0", blob) || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &screenVS)))
+                    return false;
+                if (!PS("PaperPS", paperPS) || !PS("MaskPS", maskPS) || !PS("ResolvePS", resolvePS) ||
+                    !PS("FlatPS", flatPS) || !PS("FlatShadowPS", flatShadowPS) || !PS("BlurPS", blurPS))
+                    return false;
+                D3D11_RASTERIZER_DESC rs{};
+                rs.FillMode = D3D11_FILL_SOLID;
+                rs.CullMode = D3D11_CULL_NONE;
+                rs.DepthClipEnable = TRUE;
+                if (FAILED(device->CreateRasterizerState(&rs, &raster)))
+                    return false;
+                D3D11_SAMPLER_DESC sd{};
+                sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+                sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+                sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+                sd.MaxLOD = D3D11_FLOAT32_MAX;
+                if (FAILED(device->CreateSamplerState(&sd, &sampler)))
+                    return false;
+                D3D11_BUFFER_DESC bd{};
+                bd.ByteWidth = UINT(sizeof(Vertex) * PaperMesh::COLS * PaperMesh::ROWS * 6);
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                if (FAILED(device->CreateBuffer(&bd, nullptr, &vertices)))
+                    return false;
+                bd = {};
+                bd.ByteWidth = sizeof(Params);
+                bd.Usage = D3D11_USAGE_DEFAULT;
+                bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                if (FAILED(device->CreateBuffer(&bd, nullptr, &constants)))
+                    return false;
+                ++counters.devices;
+                ready = true;
                 OutputDebugStringW(L"PaperMess: shared D3D11 hardware renderer active.\n");
                 return true;
             }
+
             void ReleaseScratch()
             {
-                if(ctx) { ctx->ClearState();ctx->Flush(); }
-                high={};output={};maskA={};maskB={};staging.Reset();dib.Reset();capacity=0;
+                // Remove references held by the immediate context.
+                if (ctx)
+                    ctx->ClearState();
+
+                // Release application-owned GPU resources.
+                high = {};
+                output = {};
+                maskA = {};
+                maskB = {};
+
+                staging.Reset();
+                capacity = 0;
+
+                // Submit pending destruction after releasing references.
+                if (ctx)
+                    ctx->Flush();
             }
+
             void Disable()
             {
-                if(ctx) {ctx->ClearState();ctx->Flush();}
-                for(auto &e:cache)e={};
+                if (ctx)
+                {
+                    ctx->ClearState();
+                    ctx->Flush();
+                }
+                while (!pins.empty())
+                    ReleasePin(pins.begin()->first, true);
+                composition.Reset();
+                failedPins.clear();
+                for (auto &e : cache)
+                    e = {};
                 ReleaseScratch();
-                ready=false;ctx.Reset();device.Reset();
-                meshVS.Reset();screenVS.Reset();paperPS.Reset();maskPS.Reset();resolvePS.Reset();
-                flatPS.Reset();flatShadowPS.Reset();blurPS.Reset();layout.Reset();raster.Reset();sampler.Reset();
-                vertices.Reset();constants.Reset();
+                ready = false;
+                ctx.Reset();
+                device.Reset();
+                meshVS.Reset();
+                screenVS.Reset();
+                paperPS.Reset();
+                maskPS.Reset();
+                resolvePS.Reset();
+                flatPS.Reset();
+                flatShadowPS.Reset();
+                blurPS.Reset();
+                layout.Reset();
+                raster.Reset();
+                sampler.Reset();
+                vertices.Reset();
+                constants.Reset();
             }
-            D3D11_TEXTURE2D_DESC Desc(int w,int h) const
+
+            void TrimUnusedMemory()
             {
-                D3D11_TEXTURE2D_DESC d{};d.Width=w;d.Height=h;d.MipLevels=1;d.ArraySize=1;
-                d.Format=Format;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;
+                if (!device || !ready)
+                    return;
+
+                // Never trim while composition pins are active.
+                if (!pins.empty())
+                    return;
+
+                for (const auto &entry : cache)
+                {
+                    if (entry.owner)
+                        return;
+                }
+
+                ReleaseScratch();
+
+                ComPtr<IDXGIDevice3> dxgiDevice;
+
+                if (SUCCEEDED(device.As(&dxgiDevice)))
+                {
+                    dxgiDevice->Trim();
+                }
+            }
+
+            D3D11_TEXTURE2D_DESC Desc(int w, int h) const
+            {
+                D3D11_TEXTURE2D_DESC d{};
+                d.Width = w;
+                d.Height = h;
+                d.MipLevels = 1;
+                d.ArraySize = 1;
+                d.Format = Format;
+                d.SampleDesc.Count = 1;
+                d.Usage = D3D11_USAGE_DEFAULT;
                 return d;
             }
-            bool MakeTarget(Target &t,int n)
+            bool MakeTarget(Target &t, int n)
             {
-                auto d=Desc(n,n);d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-                return SUCCEEDED(device->CreateTexture2D(&d,nullptr,&t.tex))&&
-                    SUCCEEDED(device->CreateRenderTargetView(t.tex.Get(),nullptr,&t.rtv))&&
-                    SUCCEEDED(device->CreateShaderResourceView(t.tex.Get(),nullptr,&t.srv));
+                auto d = Desc(n, n);
+                d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                return SUCCEEDED(device->CreateTexture2D(&d, nullptr, &t.tex)) &&
+                       SUCCEEDED(device->CreateRenderTargetView(t.tex.Get(), nullptr, &t.rtv)) &&
+                       SUCCEEDED(device->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv));
             }
             bool Ensure(int n)
             {
-                if(n<=capacity)return true;
+                if (n <= capacity)
+                    return true;
                 ReleaseScratch();
-                if(!MakeTarget(high,n*2)||!MakeTarget(output,n)||!MakeTarget(maskA,n)||!MakeTarget(maskB,n))return false;
-                auto d=Desc(n,n);d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-                if(FAILED(device->CreateTexture2D(&d,nullptr,&staging)))return false;
-                capacity=n;return true;
+                if (!MakeTarget(high, n * 2) || !MakeTarget(output, n) || !MakeTarget(maskA, n) || !MakeTarget(maskB, n))
+                    return false;
+                capacity = n;
+                return true;
             }
-            bool Texture(Note &note,const uint32_t *pixels,bool cacheable,bool hit,CachedTexture &temp,ID3D11ShaderResourceView *&srv)
+            bool Texture(Note &note, const uint32_t *pixels, bool cacheable, bool hit, CachedTexture &temp, ID3D11ShaderResourceView *&srv)
             {
-                CachedTexture *slot=&temp;
-                if(cacheable)
+                CachedTexture *slot = &temp;
+                if (cacheable)
                 {
-                    slot=&cache[0];
-                    for(auto &e:cache)
+                    slot = &cache[0];
+                    for (auto &e : cache)
                     {
-                        if(e.owner==&note){slot=&e;break;}
-                        if(!e.owner||e.used<slot->used)slot=&e;
+                        if (e.owner == &note)
+                        {
+                            slot = &e;
+                            break;
+                        }
+                        if (!e.owner || e.used < slot->used)
+                            slot = &e;
                     }
-                    if(hit&&slot->owner==&note&&slot->w==note.width&&slot->h==note.height&&slot->srv)
-                    {slot->used=++clock;srv=slot->srv.Get();++counters.hits;return true;}
+                    if (hit && slot->owner == &note && slot->w == note.width && slot->h == note.height && slot->srv)
+                    {
+                        slot->used = ++clock;
+                        srv = slot->srv.Get();
+                        ++counters.hits;
+                        return true;
+                    }
                 }
-                if(!slot->tex||slot->w!=note.width||slot->h!=note.height)
+                if (!slot->tex || slot->w != note.width || slot->h != note.height)
                 {
-                    *slot={};
-                    auto d=Desc(note.width,note.height);d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-                    D3D11_SUBRESOURCE_DATA data{pixels,UINT(note.width*4),0};
-                    if(FAILED(device->CreateTexture2D(&d,&data,&slot->tex))||
-                       FAILED(device->CreateShaderResourceView(slot->tex.Get(),nullptr,&slot->srv)))return false;
+                    *slot = {};
+                    auto d = Desc(note.width, note.height);
+                    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA data{pixels, UINT(note.width * 4), 0};
+                    if (FAILED(device->CreateTexture2D(&d, &data, &slot->tex)) ||
+                        FAILED(device->CreateShaderResourceView(slot->tex.Get(), nullptr, &slot->srv)))
+                        return false;
                 }
-                else ctx->UpdateSubresource(slot->tex.Get(),0,nullptr,pixels,UINT(note.width*4),0);
-                slot->owner=&note;slot->w=note.width;slot->h=note.height;slot->used=++clock;
-                srv=slot->srv.Get();++counters.uploads;return true;
+                else
+                    ctx->UpdateSubresource(slot->tex.Get(), 0, nullptr, pixels, UINT(note.width * 4), 0);
+                slot->owner = &note;
+                slot->w = note.width;
+                slot->h = note.height;
+                slot->used = ++clock;
+                srv = slot->srv.Get();
+                ++counters.uploads;
+                return true;
             }
-            Params ParamsFor(const Note &n,int canvas) const
+            Params ParamsFor(const Note &n, int canvas) const
             {
-                return {{float(canvas),float(n.width),float(n.height),float(MARGIN)},
-                        {float(std::cos(n.angle)),float(std::sin(n.angle)),float(PaperMaterial::SHADOW_OFFSET_X),float(PaperMaterial::SHADOW_OFFSET_Y)},
-                        {float(PaperMaterial::SHADOW_RADIUS),float(PaperMaterial::SHADOW_OPACITY),0,0}};
+                return {{float(canvas), float(n.width), float(n.height), float(MARGIN)},
+                        {float(std::cos(n.angle)), float(std::sin(n.angle)), float(PaperMaterial::SHADOW_OFFSET_X), float(PaperMaterial::SHADOW_OFFSET_Y)},
+                        {float(PaperMaterial::SHADOW_RADIUS), float(PaperMaterial::SHADOW_OPACITY), 0, 0}};
             }
             void Unbind()
             {
-                ID3D11ShaderResourceView *empty=nullptr;
-                ctx->PSSetShaderResources(0,1,&empty);
-                ctx->OMSetRenderTargets(0,nullptr,nullptr);
+                ID3D11ShaderResourceView *empty = nullptr;
+                ctx->PSSetShaderResources(0, 1, &empty);
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
             }
-            void Setup(Target &to,int n,ID3D11PixelShader *ps,ID3D11ShaderResourceView *src,const Params &p)
+            void Setup(Target &to, int n, ID3D11PixelShader *ps, ID3D11ShaderResourceView *src, const Params &p)
             {
                 Unbind();
-                auto *rt=to.rtv.Get();ctx->OMSetRenderTargets(1,&rt,nullptr);
-                const float zero[4]={};ctx->ClearRenderTargetView(rt,zero);
-                D3D11_VIEWPORT vp{0,0,float(n),float(n),0,1};ctx->RSSetViewports(1,&vp);
-                ctx->RSSetState(raster.Get());ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                ctx->PSSetShader(ps,nullptr,0);ctx->PSSetShaderResources(0,1,&src);
-                auto *s=sampler.Get();ctx->PSSetSamplers(0,1,&s);
-                ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
-                auto *cb=constants.Get();ctx->PSSetConstantBuffers(0,1,&cb);
+                auto *rt = to.rtv.Get();
+                ctx->OMSetRenderTargets(1, &rt, nullptr);
+                const float zero[4] = {};
+                ctx->ClearRenderTargetView(rt, zero);
+                D3D11_VIEWPORT vp{0, 0, float(n), float(n), 0, 1};
+                ctx->RSSetViewports(1, &vp);
+                ctx->RSSetState(raster.Get());
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->PSSetShaderResources(0, 1, &src);
+                auto *s = sampler.Get();
+                ctx->PSSetSamplers(0, 1, &s);
+                ctx->UpdateSubresource(constants.Get(), 0, nullptr, &p, 0, 0);
+                auto *cb = constants.Get();
+                ctx->PSSetConstantBuffers(0, 1, &cb);
             }
-            void Screen(Target &to,int n,ID3D11PixelShader *ps,ID3D11ShaderResourceView *src,const Params &p)
+            void Screen(Target &to, int n, ID3D11PixelShader *ps, ID3D11ShaderResourceView *src, const Params &p)
             {
-                Setup(to,n,ps,src,p);
+                Setup(to, n, ps, src, p);
                 ctx->IASetInputLayout(nullptr);
-                ctx->VSSetShader(screenVS.Get(),nullptr,0);ctx->Draw(3,0);Unbind();
+                ctx->VSSetShader(screenVS.Get(), nullptr, 0);
+                ctx->Draw(3, 0);
+                Unbind();
             }
-            bool Mesh(Target &to,int n,int canvas,const PaperMesh::Mesh &mesh,bool shadow,
-                      ID3D11ShaderResourceView *src,const Params &p)
+            bool Mesh(Target &to, int n, int canvas, const PaperMesh::Mesh &mesh, bool shadow,
+                      ID3D11ShaderResourceView *src, const Params &p)
             {
                 D3D11_MAPPED_SUBRESOURCE map{};
-                if(FAILED(ctx->Map(vertices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map)))return false;
-                auto *dst=static_cast<Vertex*>(map.pData);UINT count=0;
-                for(const auto &t:mesh.triangles)
-                    for(int i:{t.a,t.b,t.c})
+                if (FAILED(ctx->Map(vertices.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
+                    return false;
+                auto *dst = static_cast<Vertex *>(map.pData);
+                UINT count = 0;
+                for (const auto &t : mesh.triangles)
+                    for (int i : {t.a, t.b, t.c})
                     {
-                        const auto &v=mesh.vertices[i];auto xy=shadow?v.shadow:v.screen;
-                        dst[count++]={float((xy.x+.5)*2/canvas-1),float(1-(xy.y+.5)*2/canvas),float(v.u),float(v.v),float(v.light)};
+                        const auto &v = mesh.vertices[i];
+                        auto xy = shadow ? v.shadow : v.screen;
+                        dst[count++] = {float((xy.x + .5) * 2 / canvas - 1), float(1 - (xy.y + .5) * 2 / canvas), float(v.u), float(v.v), float(v.light)};
                     }
-                ctx->Unmap(vertices.Get(),0);
-                Setup(to,n,shadow?maskPS.Get():paperPS.Get(),src,p);
-                ctx->IASetInputLayout(layout.Get());auto *vb=vertices.Get();UINT stride=sizeof(Vertex),offset=0;
-                ctx->IASetVertexBuffers(0,1,&vb,&stride,&offset);ctx->VSSetShader(meshVS.Get(),nullptr,0);
-                ctx->Draw(count,0);Unbind();return true;
+                ctx->Unmap(vertices.Get(), 0);
+                Setup(to, n, shadow ? maskPS.Get() : paperPS.Get(), src, p);
+                ctx->IASetInputLayout(layout.Get());
+                auto *vb = vertices.Get();
+                UINT stride = sizeof(Vertex), offset = 0;
+                ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                ctx->VSSetShader(meshVS.Get(), nullptr, 0);
+                ctx->Draw(count, 0);
+                Unbind();
+                return true;
             }
-            template<class Read> bool Frame(Note &note,const uint32_t *pixels,int n,bool cacheable,bool hit,bool reuseShadow,Read &&read)
+            template <class Read>
+            bool Frame(Note &note, const uint32_t *pixels, int n, bool cacheable, bool hit, bool reuseShadow, Read &&read)
             {
-                if(!Ensure(n))return false;
-                CachedTexture temp;ID3D11ShaderResourceView *src=nullptr;
-                if(!Texture(note,pixels,cacheable,hit,temp,src))return false;
-                const auto p=ParamsFor(note,n);
-                const bool curved=PaperBending::Curved(note.bending);
+                if (!Ensure(n))
+                    return false;
+                CachedTexture temp;
+                ID3D11ShaderResourceView *src = nullptr;
+                if (!Texture(note, pixels, cacheable, hit, temp, src))
+                    return false;
+                const auto p = ParamsFor(note, n);
+                const bool curved = PaperBending::Curved(note.bending);
                 PaperMesh::Mesh mesh;
-                if(curved)
+                if (curved)
                 {
-                    mesh=PaperMesh::Build(note.width,note.height,MARGIN,note.bending,note.angle,n);
-                    if(!Mesh(high,n*2,n,mesh,false,src,p))return false;
-                    Screen(output,n,resolvePS.Get(),high.srv.Get(),p);
+                    mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                    if (!Mesh(high, n * 2, n, mesh, false, src, p))
+                        return false;
+                    Screen(output, n, resolvePS.Get(), high.srv.Get(), p);
                 }
-                else Screen(output,n,flatPS.Get(),src,p);
-                if(!read(false))return false;
-                if(!reuseShadow)
+                else
+                    Screen(output, n, flatPS.Get(), src, p);
+                if (!read(false))
+                    return false;
+                if (!reuseShadow)
                 {
-                    if(curved)
+                    if (curved)
                     {
-                        if(!Mesh(maskA,n,n,mesh,true,nullptr,p))return false;
-                        auto b=p;b.shade[1]=1;b.shade[2]=1;b.shade[3]=0;
-                        Screen(maskB,n,blurPS.Get(),maskA.srv.Get(),b);
-                        b.shade[2]=0;b.shade[3]=1;
-                        Screen(maskA,n,blurPS.Get(),maskB.srv.Get(),b);
-                        b.shade[2]=1;b.shade[3]=0;
-                        Screen(maskB,n,blurPS.Get(),maskA.srv.Get(),b);
-                        b.shade[1]=float(PaperMaterial::SHADOW_OPACITY);b.shade[2]=0;b.shade[3]=1;
-                        Screen(output,n,blurPS.Get(),maskB.srv.Get(),b);
+                        if (!Mesh(maskA, n, n, mesh, true, nullptr, p))
+                            return false;
+                        auto b = p;
+                        b.shade[1] = 1;
+                        b.shade[2] = 1;
+                        b.shade[3] = 0;
+                        Screen(maskB, n, blurPS.Get(), maskA.srv.Get(), b);
+                        b.shade[2] = 0;
+                        b.shade[3] = 1;
+                        Screen(maskA, n, blurPS.Get(), maskB.srv.Get(), b);
+                        b.shade[2] = 1;
+                        b.shade[3] = 0;
+                        Screen(maskB, n, blurPS.Get(), maskA.srv.Get(), b);
+                        b.shade[1] = float(PaperMaterial::SHADOW_OPACITY);
+                        b.shade[2] = 0;
+                        b.shade[3] = 1;
+                        Screen(output, n, blurPS.Get(), maskB.srv.Get(), b);
                     }
-                    else Screen(output,n,flatShadowPS.Get(),nullptr,p);
-                    if(!read(true))return false;
+                    else
+                        Screen(output, n, flatShadowPS.Get(), nullptr, p);
+                    if (!read(true))
+                        return false;
                 }
-                ++counters.frames;return true;
+                ++counters.frames;
+                return true;
             }
-            bool Read(int n,void *dest,size_t stride)
+
+            bool Read(int n, void *dest, size_t stride)
             {
-                D3D11_BOX box{0,0,0,UINT(n),UINT(n),1};
-                ctx->CopySubresourceRegion(staging.Get(),0,0,0,0,output.tex.Get(),0,&box);
+                // Diagnostic-only readback; never allocate staging in live rendering.
+                if (!staging)
+                {
+                    auto d = Desc(capacity, capacity);
+                    d.Usage = D3D11_USAGE_STAGING;
+                    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    if (FAILED(device->CreateTexture2D(&d, nullptr, &staging)))
+                        return false;
+                }
+                ++counters.readbacks;
+                D3D11_BOX box{0, 0, 0, UINT(n), UINT(n), 1};
+                ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, output.tex.Get(), 0, &box);
                 D3D11_MAPPED_SUBRESOURCE map{};
-                if(FAILED(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&map)))return false;
-                for(int y=0;y<n;++y)std::memcpy(static_cast<char*>(dest)+y*stride,
-                         static_cast<const char*>(map.pData)+size_t(y)*map.RowPitch,size_t(n)*4);
-                ctx->Unmap(staging.Get(),0);return true;
+                if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+                    return false;
+                for (int y = 0; y < n; ++y)
+                    std::memcpy(static_cast<char *>(dest) + y * stride,
+                                static_cast<const char *>(map.pData) + size_t(y) * map.RowPitch, size_t(n) * 4);
+                ctx->Unmap(staging.Get(), 0);
+                return true;
             }
         };
+
         Renderer renderer;
+
         bool Fail()
         {
             ++counters.failures;
-            if(renderer.device)
+            if (renderer.device)
             {
-                const HRESULT reason=renderer.device->GetDeviceRemovedReason();
-                wchar_t msg[96];swprintf(msg,96,L"GPU renderer disabled; device removed reason=0x%08lX",static_cast<unsigned long>(reason));
+                const HRESULT reason = renderer.device->GetDeviceRemovedReason();
+                wchar_t msg[96];
+                swprintf(msg, 96, L"GPU renderer disabled; device removed reason=0x%08lX", static_cast<unsigned long>(reason));
                 Log(msg);
             }
             renderer.Disable();
@@ -420,50 +745,173 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             return false;
         }
     }
+
+    MemoryInfo QueryMemory()
+    {
+        MemoryInfo result{};
+
+        // Monitoring must not initialize the GPU.
+        if (!renderer.device || !renderer.ready)
+            return result;
+
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+
+        if (FAILED(renderer.device.As(&dxgiDevice)))
+            return result;
+
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+
+        if (FAILED(dxgiDevice->GetAdapter(&adapter)))
+            return result;
+
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+
+        if (FAILED(adapter.As(&adapter3)))
+            return result;
+
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                &local)))
+        {
+            result.localUsage = local.CurrentUsage;
+            result.localBudget = local.Budget;
+            result.localValid = true;
+        }
+
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonLocal{};
+
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                &nonLocal)))
+        {
+            result.nonLocalUsage = nonLocal.CurrentUsage;
+            result.nonLocalBudget = nonLocal.Budget;
+            result.nonLocalValid = true;
+        }
+
+        return result;
+    }
+
     Stats GetStats()
     {
-        auto s=counters;
-        for(const auto &e:renderer.cache) if(e.owner)++s.textures;
+        auto s = counters;
+        s.pins = renderer.pins.size();
+        for (const auto &e : renderer.cache)
+            if (e.owner)
+                ++s.textures;
         return s;
     }
+
     bool Available()
     {
-        if(!enabled)return false;
-        if(renderer.attempted)return renderer.ready;
-        return renderer.Init()||Fail();
+        if (!enabled)
+            return false;
+        if (renderer.attempted)
+            return renderer.ready;
+        return renderer.Init() || Fail();
     }
-    bool Present(Note &note,HDC screen,const uint32_t *pixels,int n,POINT *destination,
-                 bool cacheable,bool textureHit,bool reuseShadow)
+
+    bool PrepareCpuShadow(Note &note)
     {
-        if(!Available())return false;
+        return Renderer::PreparePaper(note, false);
+    }
+
+    bool Present(Note &note, HDC screen, const uint32_t *pixels, int n, POINT *destination,
+                 bool cacheable, bool textureHit, bool reuseShadow)
+    {
+        (void)screen;
+        if (!Available() || !renderer.InitComposition() || renderer.failedPins.count(&note))
+        {
+            if (renderer.pins.count(&note))
+            {
+                note.shadowReady = false;
+                renderer.ReleasePin(&note, true);
+            }
+            return false;
+        }
+
+        if (!Renderer::PreparePaper(note, true))
+            return false;
+
         SlowFrameWatch watch(n);
-        if(!renderer.Frame(note,pixels,n,cacheable,textureHit,reuseShadow,[&](bool shadow)
+        auto &pin = renderer.pins[&note];
+
+        const bool geometryChanged = !reuseShadow || pin.paper.size != n || pin.shadow.size != n;
+        reuseShadow = !geometryChanged;
+        auto fail = [&]()
         {
-            if(!renderer.dib.Ensure(screen,n))return false;
-            GdiFlush();
-            if(!renderer.Read(n,renderer.dib.bits,size_t(renderer.dib.capacity)*4))return false;
-            SIZE size{n,n}; POINT origin{};
-            BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-            return UpdateLayeredWindow(shadow?note.shadow:note.hwnd,screen,destination,&size,
-                    renderer.dib.dc,&origin,0,&blend,ULW_ALPHA)!=FALSE;
-        })) return Fail();
-        if(!reuseShadow)note.shadowReady=true;
+            ++counters.failures;
+            note.shadowReady = false;
+            renderer.ReleasePin(&note, true);
+            renderer.failedPins.insert(&note);
+            Log(L"composition pin failed; CPU fallback until pin reattached");
+            return false;
+        };
+        if (!renderer.EnsurePin(pin, note.hwnd, n))
+            return fail();
+        if (!renderer.Frame(note, pixels, n, cacheable, textureHit, reuseShadow, [&](bool shadow)
+                            { return renderer.CopyToLayer(shadow ? pin.shadow : pin.paper, n); }))
+            return fail();
+        RECT bounds{};
+        if (!GetWindowRect(note.hwnd, &bounds))
+            return fail();
+        if (bounds.left != destination->x || bounds.top != destination->y ||
+            bounds.right - bounds.left != n || bounds.bottom - bounds.top != n)
+        {
+            if (!SetWindowPos(note.hwnd, nullptr, destination->x, destination->y, n, n,
+                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER))
+                return fail();
+        }
+        if (geometryChanged && !renderer.ShapeInput(note, n))
+            return fail();
+        if (FAILED(renderer.composition->Commit()))
+            return fail();
+        note.shadowReady = true;
+        ++counters.presentations;
         return true;
     }
-    bool Capture(Note &note,const uint32_t *pixels,int n,bool hit,std::vector<uint32_t> &paper,std::vector<uint32_t> &shadow)
+
+    bool Capture(Note &note, const uint32_t *pixels, int n, bool hit, std::vector<uint32_t> &paper, std::vector<uint32_t> &shadow)
     {
-        if(!Available())return false;
-        if(!renderer.Frame(note,pixels,n,true,hit,false,[&](bool shade)
-        {
+        if (!Available())
+            return false;
+        if (!renderer.Frame(note, pixels, n, true, hit, false, [&](bool shade)
+                            {
             auto &out=shade?shadow:paper;out.resize(size_t(n)*n);
-            return renderer.Read(n,out.data(),size_t(n)*4);
-        }))return Fail();
+            return renderer.Read(n,out.data(),size_t(n)*4); }))
+            return Fail();
         return true;
     }
+
     void Forget(const Note *note)
     {
-        for(auto &e:renderer.cache)if(e.owner==note)e={};
-        if(GetStats().textures==0&&renderer.ready)renderer.ReleaseScratch();
+        renderer.ReleasePin(note, false);
+
+        renderer.failedPins.erase(note);
+
+        for (auto &entry : renderer.cache)
+        {
+            if (entry.owner == note)
+                entry = {};
+        }
+
+        if (!renderer.ready)
+            return;
+
+        const auto stats = GetStats();
+
+        if (stats.textures == 0)
+        {
+            if (stats.pins == 0)
+                renderer.TrimUnusedMemory();
+            else
+                renderer.ReleaseScratch();
+        }
     }
-    void Shutdown(){renderer.Disable();}
+
+    void Shutdown() { renderer.Disable(); }
 }

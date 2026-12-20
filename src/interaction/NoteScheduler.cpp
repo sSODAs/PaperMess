@@ -2,19 +2,31 @@
 #include "render/NoteRenderer.h"
 #include "diagnostics/PaperBenchmark.h"
 #include "interaction/SchedulerQueue.h"
+#include "render/AdaptiveRender.h"
+#include "render/SharedGpuRenderer.h"
+#include "diagnostics/HardwareMonitor.h"
+#include "interaction/FrameTimer.h"
+#include <fstream>
+#include <filesystem>
 
 // A single UI-thread timer, armed only for active physics or dirty frames.
 // Keep the legacy solver and a soft render budget. One expensive frame may
 // exceed the budget, but it cannot cause an unbounded batch of stale frames.
 namespace
 {
-    constexpr UINT FRAME_MS = 16;
-    constexpr double SOFT_BUDGET_MS = 12.;
-    UINT_PTR timer = 0;
+    UINT activeFrameMs = 0;
+    ULONGLONG lastHardwareSample = 0;
+    PaperBenchmark::Clock::time_point lastTick{};
+    double tickIntervalSum = 0.0;
+    double tickIntervalMax = 0.0;
+    uint64_t tickIntervalCount = 0;
+    uint64_t lateTicks = 0;
+    PaperTiming::FrameTimer frameTimer;
     PaperScheduler::Queue<Note> pending;
     bool ticking = false;
     uint64_t coalesced = 0, frames = 0;
-    void CALLBACK OnTick(HWND, UINT, UINT_PTR id, DWORD);
+    void OnTick();
+
     bool HasPhysics()
     {
         for (const auto &n : g_notes)
@@ -22,21 +34,35 @@ namespace
                 return true;
         return false;
     }
+
     void SleepIfIdle()
     {
-        if (timer && !ticking && pending.Empty() && !HasPhysics())
+        if (frameTimer.Running() &&
+            !ticking &&
+            pending.Empty() &&
+            !HasPhysics())
         {
-            KillTimer(nullptr, timer);
-            timer = 0;
+            frameTimer.Stop();
+            lastTick = {};
+            activeFrameMs = 0;
         }
     }
+
     bool Arm()
     {
-        if (timer)
+        if (frameTimer.Running())
             return true;
-        timer = SetTimer(nullptr, 0, FRAME_MS, OnTick);
-        return timer != 0;
+
+        activeFrameMs =
+            AdaptiveRender::controller.Current().frameMs;
+
+        lastTick = {};
+        if (frameTimer.Start(activeFrameMs, OnTick))
+            return true;
+        activeFrameMs = 0;
+        return false;
     }
+
     void Recover(Note &n)
     {
         n.bendingClock = 0;
@@ -45,12 +71,54 @@ namespace
         if (n.hwnd && IsWindow(n.hwnd))
             RenderNote(n);
     }
-    void CALLBACK OnTick(HWND, UINT, UINT_PTR id, DWORD)
+
+    void SampleHardware(ULONGLONG now)
     {
-        if (!timer || id != timer || ticking)
+        if (lastHardwareSample &&
+            now - lastHardwareSample < 1000)
             return;
+
+        lastHardwareSample = now;
+
+        const auto system = HardwareMonitor::ReadSystem();
+        const auto gpu = SharedGpu::QueryMemory();
+
+        const bool pressure =
+            HardwareMonitor::HasMemoryPressure(system) ||
+            gpu.LocalPressure() >= 0.90 ||
+            gpu.NonLocalPressure() >= 0.90;
+
+        AdaptiveRender::controller.SetMemoryPressure(
+            pressure);
+    }
+
+    void OnTick()
+    {
+        if (!frameTimer.Running() || ticking)
+            return;
+
         ticking = true;
+
+        const auto tickStart =
+            PaperBenchmark::Clock::now();
+
+        if (lastTick.time_since_epoch().count() != 0)
+        {
+            const double interval = PaperBenchmark::Millis(tickStart - lastTick);
+            tickIntervalSum += interval;
+            tickIntervalMax = (std::max)(tickIntervalMax, interval);
+            ++tickIntervalCount;
+            if (interval > activeFrameMs * 1.5)
+                ++lateTicks;
+        }
+        lastTick = tickStart;
+
+        bool renderedAny = false;
+
         const ULONGLONG now = GetTickCount64();
+
+        SampleHardware(now);
+
         // Physics first. All active notes receive elapsed time independently of the
         // number of raster frames we can afford to present this tick.
         for (auto &ptr : g_notes)
@@ -68,7 +136,8 @@ namespace
             if (!PaperPeel::NeedsTick(n.peel, n.bending))
             {
                 n.bendingClock = 0;
-                if (n.previewFrame && !pending.Push(&n)) ++coalesced;
+                if (n.previewFrame && !pending.Push(&n))
+                    ++coalesced;
                 continue;
             }
             const auto previous = n.bending;
@@ -83,38 +152,76 @@ namespace
                 if (!pending.Push(&n))
                     ++coalesced;
             }
-            if (!PaperPeel::NeedsTick(n.peel, n.bending)) {
+            if (!PaperPeel::NeedsTick(n.peel, n.bending))
+            {
                 n.bendingClock = 0;
-                if (n.previewFrame && !pending.Push(&n)) ++coalesced;
+                if (n.previewFrame && !pending.Push(&n))
+                    ++coalesced;
             }
         }
+
         const auto start = PaperBenchmark::Clock::now();
+
         while (!pending.Empty())
         {
             Note *n = pending.Pop();
             if (n && IsLiveNote(n) && n->hwnd && IsWindowVisible(n->hwnd))
             {
-                if (RenderNote(*n))
+                const bool rendered = RenderNote(*n);
+
+                if (rendered)
+                {
+                    renderedAny = true;
                     ++frames;
+                }
                 else
                 {
                     Recover(*n);
                     OutputDebugStringW(L"PaperMess: scheduled frame failed; restored rest state.\n");
                 }
-                if (PaperBenchmark::Millis(PaperBenchmark::Clock::now() - start) >= SOFT_BUDGET_MS)
+                if (PaperBenchmark::Millis(
+                        PaperBenchmark::Clock::now() - start) >= AdaptiveRender::controller.Current().budgetMs)
+                {
                     break;
+                }
             }
         }
+
+        const double tickMs = PaperBenchmark::Millis(
+            PaperBenchmark::Clock::now() - tickStart);
+
+        const bool backlog = !pending.Empty();
+
+        if (renderedAny || backlog)
+        {
+            AdaptiveRender::controller.Observe(
+                tickMs,
+                backlog);
+        }
+
         ticking = false;
         SleepIfIdle();
+
+        const UINT desiredFrameMs =
+            AdaptiveRender::controller.Current().frameMs;
+
+        if (frameTimer.Running() &&
+            desiredFrameMs != activeFrameMs)
+        {
+            activeFrameMs = desiredFrameMs;
+            frameTimer.SetInterval(desiredFrameMs);
+            lastTick = {};
+        }
     }
 }
+
 void StopBendingTimer(Note &n)
 {
     n.bendingClock = 0;
     pending.Forget(&n);
     SleepIfIdle();
 }
+
 void StartBendingTimer(Note &n)
 {
     if (!n.hwnd || !PaperPeel::NeedsTick(n.peel, n.bending))
@@ -131,6 +238,7 @@ void StartBendingTimer(Note &n)
         SleepIfIdle();
     }
 }
+
 void QueueAnimationRender(Note &n)
 {
     if (!n.hwnd || !IsWindowVisible(n.hwnd))
@@ -144,21 +252,51 @@ void QueueAnimationRender(Note &n)
             Recover(n);
     }
 }
+
 void ForgetPendingRender(Note &n)
 {
     pending.Forget(&n);
     SleepIfIdle();
 }
+
 void ShutdownRenderScheduler()
 {
-    if (timer)
-        KillTimer(nullptr, timer);
-    timer = 0;
+    frameTimer.Shutdown();
+
+    activeFrameMs = 0;
+
     pending.Clear();
+
     for (auto &n : g_notes)
         n->bendingClock = 0;
+
+    if (tickIntervalCount > 0)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(L"outputs", ec);
+        std::ofstream out(std::filesystem::path(L"outputs/frame_pacing.csv"),
+                          std::ios::trunc);
+        if (out)
+        {
+            out << "samples,mean_interval_ms,max_interval_ms,late_ticks\n";
+            out << tickIntervalCount << ','
+                << tickIntervalSum / tickIntervalCount << ','
+                << tickIntervalMax << ',' << lateTicks << '\n';
+        }
+    }
+    lastTick = {};
+    tickIntervalSum = 0.0;
+    tickIntervalMax = 0.0;
+    tickIntervalCount = 0;
+    lateTicks = 0;
+    lastHardwareSample = 0;
 }
-bool RenderSchedulerRunning() { return timer != 0; }
+
+bool RenderSchedulerRunning()
+{
+    return frameTimer.Running();
+}
+
 size_t RenderSchedulerPending() { return pending.Size(); }
 uint64_t RenderSchedulerFrames() { return frames; }
 uint64_t RenderSchedulerCoalesced() { return coalesced; }

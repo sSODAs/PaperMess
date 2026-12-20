@@ -1,4 +1,4 @@
-#include "windows/Registry.h"
+#include "platform/windows/Registry.h"
 #include <windows.h>
 #include <string>
 

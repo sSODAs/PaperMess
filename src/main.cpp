@@ -3,7 +3,11 @@
 #include "render/SharedGpuRenderer.h"
 #include "workspace/WorkspaceStore.h"
 #include "ui/ModernPanel.h"
-#include "windows/Registry.h"
+#include "platform/windows/Registry.h"
+
+int RunGpuLifecycleStressTest();
+int RunSchedulerLifecycleStressTest();
+
 LRESULT CALLBACK ControllerProc(
     HWND hwnd,
     UINT message,
@@ -11,11 +15,15 @@ LRESULT CALLBACK ControllerProc(
     LPARAM lParam)
 {
     // Hidden top-level controller receives the Windows logoff/shutdown broadcast.
-    if (message == WM_QUERYENDSESSION) return TRUE;
-    if (message == WM_ENDSESSION) {
-        if (wParam) {
+    if (message == WM_QUERYENDSESSION)
+        return TRUE;
+    if (message == WM_ENDSESSION)
+    {
+        if (wParam)
+        {
             Sidebar::FinishNoteName(true);
-            if (!SaveWorkspace()) OutputDebugStringW(L"PaperMess: final session save failed.\n");
+            if (!SaveWorkspace())
+                OutputDebugStringW(L"PaperMess: final session save failed.\n");
         }
         return 0;
     }
@@ -30,7 +38,8 @@ LRESULT CALLBACK ControllerProc(
         // Explorer may not have finished starting when a logon shortcut runs.
         static HWND lastShell = nullptr;
         const HWND shell = GetShellWindow();
-        if (shell && shell != lastShell) RequestDesktopLayout();
+        if (shell && shell != lastShell)
+            RequestDesktopLayout();
         lastShell = shell;
         WindowAttachments::Apply(); // Low-rate recovery if a WinEvent was missed.
         if (!SaveWorkspace())
@@ -143,17 +152,26 @@ int WINAPI wWinMain(
     {
         const auto mode = args.substr(first, last - first + 1);
         automaticStartup = mode == L"--startup";
-        if (mode == L"--cpu-renderer") SharedGpu::enabled = false;
-        if (mode == L"--image-transform-test") return RunImageTransformTest();
-        if (mode == L"--gpu-render-test") return RunGpuRenderTest();
-        if (mode==L"--startup-restore-test") return RunStartupRestoreTest();
+        if (mode == L"--cpu-renderer")
+            SharedGpu::enabled = false;
+        if (mode == L"--image-transform-test")
+            return RunImageTransformTest();
+        if (mode == L"--gpu-render-test")
+            return RunGpuRenderTest();
+        if (mode == L"--gpu-lifecycle-stress")
+            return RunGpuLifecycleStressTest();
+        if (mode == L"--scheduler-lifecycle-stress")
+            return RunSchedulerLifecycleStressTest();
+        if (mode == L"--startup-restore-test")
+            return RunStartupRestoreTest();
         if (mode == L"--benchmark" || mode == L"--benchmark-cache" || mode == L"--benchmark-scheduler")
             return RunPerformanceBaseline(true, L"outputs/performance_scheduler.csv");
         if (mode == L"--benchmark-uncached")
             return RunPerformanceBaseline(false, L"outputs/performance_scheduler_uncached.csv");
         if (mode == L"--render-cache-test")
             return RunRenderCacheTest();
-        if (mode == L"--interaction-polish-test") return RunInteractionPolishTest();
+        if (mode == L"--interaction-polish-test")
+            return RunInteractionPolishTest();
         if (mode == L"--render-scheduler-test")
             return RunSchedulerTest();
         if (mode == L"--view-lifecycle-test")
@@ -168,9 +186,15 @@ int WINAPI wWinMain(
     // return above, without opening the production workspace or acquiring this lock.
     HANDLE instanceHandle = CreateMutexW(nullptr, FALSE, L"Local\\PaperMess.Workspace.v1");
     const DWORD mutexError = GetLastError();
-    if (!instanceHandle) return 1;
-    struct InstanceGuard { HANDLE h; ~InstanceGuard(){ CloseHandle(h); } } instanceGuard{instanceHandle};
-    if (mutexError == ERROR_ALREADY_EXISTS) return 0;
+    if (!instanceHandle)
+        return 1;
+    struct InstanceGuard
+    {
+        HANDLE h;
+        ~InstanceGuard() { CloseHandle(h); }
+    } instanceGuard{instanceHandle};
+    if (mutexError == ERROR_ALREADY_EXISTS)
+        return 0;
 
     // Start with Windows. Only the real instance gets here (tests and duplicate
     // launches returned above). Re-registering also repairs a stale path after the
