@@ -571,7 +571,6 @@ namespace Sidebar
     inline void Draw(Graphics &g, int w, int h, bool glass = false)
     {
         ModernPanel::GlassStyleScope style(glass);
-        using ModernPanel::Border;
         using ModernPanel::C;
         using ModernPanel::Label;
         using ModernPanel::Muted;
@@ -590,14 +589,14 @@ namespace Sidebar
         const float gripY = (h - gripH) * 0.5f;
 
         Round(g, gripX, gripY, gripW, gripH, gripW * 0.5f,
-              hover == 1 || pulling ? 0x7A7A7A : 0x9A9A9A);
+              (expanded || pulling || sliding) ? (hover == 1 || pulling ? 0x444444 : Text) : White);
 
         if (!expanded && !pulling && !sliding)
             return;
 
         g.TranslateTransform(float(BODY_SHIFT), 0.f);
         Round(g, 17, .5f, 356 - 18.f, h - 1.f, 11, glass ? AcrylicSurface::NoFill : White,
-              incoming && dropFolder >= 0 ? 0xBBD0B4 : Border);
+              incoming && dropFolder >= 0 ? 0xBBD0B4 : 0);
         Label(g, L"PaperMess", 32, 16, 235, 30, 21, Text, false, true);
         Label(g, L"Workspace", 32, 46, 232, 20, 12, Muted);
         Button(g, A_NEW, L"+ Note", 265, 22, 76, 31, true);
@@ -635,8 +634,7 @@ namespace Sidebar
             float track = float(cap * 36 - 4), thumb = std::max(12.f, track * cap / float(g_folders.size() - 1));
             Round(g, 345, float(FolderTop()) + (track - thumb) * (folderScroll - 1) / float(std::max(1, MaxFolderScroll() - 1)), 4, thumb, 2, 0xBBBBBB);
         }
-        Pen sep(C(0xEEEEEE), 1.f);
-        g.DrawLine(&sep, 32, end + 8, 341, end + 8);
+
         Label(g, L"Notes  " + std::to_wstring(shownRows.size()), 32, end + 15, 260, 23, 12, Muted);
 
         const int listTop = end + 42, listBottom = h - 14;
