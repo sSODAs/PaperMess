@@ -1,4 +1,4 @@
-﻿#include "diagnostics/ImageTransformTest.h"
+#include "diagnostics/ImageTransformTest.h"
 #include "app/AppContext.h"
 #include "render/SharedGpuRenderer.h"
 #include "workspace/WorkspaceStore.h"
@@ -162,6 +162,8 @@ int WINAPI wWinMain(
             return RunGpuLifecycleStressTest();
         if (mode == L"--scheduler-lifecycle-stress")
             return RunSchedulerLifecycleStressTest();
+        if (mode == L"--crash-test-writer") return RunCrashRecoveryTest(true);
+        if (mode == L"--crash-test-verify") return RunCrashRecoveryTest(false);
         if (mode == L"--startup-restore-test")
             return RunStartupRestoreTest();
         if (mode == L"--benchmark" || mode == L"--benchmark-cache" || mode == L"--benchmark-scheduler")

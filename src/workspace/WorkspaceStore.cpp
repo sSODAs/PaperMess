@@ -253,3 +253,40 @@ int RunStartupRestoreTest()
     g_notes.clear(); ShutdownRenderScheduler();
     return all&&out?0:4;
 }
+// Isolated process-kill test: never opens the real user workspace.
+int RunCrashRecoveryTest(bool writer)
+{
+    using namespace PaperPersistence;
+    const wchar_t* root = _wgetenv(L"PAPERMESS_CRASH_TEST_DIR");
+    if (!root || !*root) return 2;
+    WorkspaceStore::dir = std::filesystem::path(root);
+    std::error_code ec;
+    std::filesystem::create_directories(WorkspaceStore::dir, ec);
+    if (ec) return 2;
+    auto primary = WorkspaceStore::dir / L"workspace.pmws";
+    auto backup = WorkspaceStore::dir / L"workspace.backup.pmws";
+    if (writer) {
+        auto n = std::make_unique<Note>();
+        n->title = L"Crash test"; n->text = L"First saved snapshot";
+        n->wantsView = false; n->center = {200,200};
+        g_notes.push_back(std::move(n));
+        WorkspaceStore::enabled = true;
+        if (!SaveWorkspace()) return 3;
+        g_notes[0]->text = L"Latest saved snapshot";
+        if (!SaveWorkspace()) return 3;
+        g_notes[0]->text = L"Unsaved edit";
+        { std::ofstream ready(WorkspaceStore::dir / L"ready"); ready << "ready"; }
+        Sleep(INFINITE); // Parent terminates this process, no normal shutdown.
+        return 4;
+    }
+    Workspace ws; Bytes bytes;
+    if (Read(primary, bytes, ws) != ReadStatus::Valid || ws.size()!=1 || ws[0].text != u"Latest saved snapshot") return 5;
+    if (!WorkspaceStore::Restore(ws) || g_notes.size()!=1 || g_notes[0]->text != L"Latest saved snapshot") return 6;
+    g_notes.clear();
+    if (Read(backup, bytes, ws) != ReadStatus::Valid || ws.size()!=1 || ws[0].text != u"First saved snapshot") return 7;
+    { std::ofstream damaged(primary, std::ios::binary|std::ios::trunc); damaged << "interrupted"; }
+    if (Read(primary, bytes, ws) != ReadStatus::Invalid || Read(backup, bytes, ws) != ReadStatus::Valid) return 8;
+    if (!WorkspaceStore::Restore(ws) || g_notes.size()!=1 || g_notes[0]->text != L"First saved snapshot") return 9;
+    g_notes.clear();
+    return 0;
+}

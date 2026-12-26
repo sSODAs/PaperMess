@@ -934,7 +934,7 @@ int RunGpuLifecycleStressTest()
 {
     using namespace PaperBenchmark;
 
-    constexpr int NOTE_COUNT = 50;
+    const int NOTE_COUNT = _wgetenv(L"PAPERMESS_STRESS_100") ? 100 : 50;
     constexpr int CYCLES = 20;
     constexpr int CLEANUP_WAIT_MS = 2000;
 
