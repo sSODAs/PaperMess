@@ -190,6 +190,7 @@ namespace Sidebar
     constexpr UINT_PTR CONTRAST_TIMER = 0x504E;
     inline DWORD collapsedGrip = 0xFFFFFF;
     inline std::future<double> contrastSample;
+    inline ULONGLONG lastContrastSample = 0;
     inline bool ContrastBusy()
     {
         if (GetCapture() || incoming || pulling || sliding || expanded) return true;
@@ -238,8 +239,10 @@ namespace Sidebar
                 if (next != collapsedGrip) { collapsedGrip = next; Repaint(); }
             }
         }
+        if (GetTickCount64() - lastContrastSample < 50) return;
         RECT r{};
         if (GetWindowRect(hwnd,&r)) {
+            lastContrastSample = GetTickCount64();
             try { contrastSample = std::async(std::launch::async, SampleGripContrast, r); }
             catch (...) {} // Contrast is optional; retain last known color.
         }
@@ -537,13 +540,17 @@ namespace Sidebar
         {
             AcrylicSurface::Clear(hwnd);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
-            SetLayeredWindowAttributes(hwnd, RGB(255,0,255), 255, LWA_COLORKEY);
+            // Per-pixel alpha is supplied by UpdateLayeredWindow in WM_PAINT.
         }
         const DWORD nc = showBody ? 0 : 1;
+        const DWORD corners = showBody ? 2 : 1;
+        DwmSetWindowAttribute(hwnd, 33, &corners, sizeof(corners));
+        const BOOL transitions = showBody ? FALSE : TRUE;
+        DwmSetWindowAttribute(hwnd, 3, &transitions, sizeof(transitions));
         DwmSetWindowAttribute(hwnd, 2, &nc, sizeof(nc));
         SetWindowPos(hwnd, nullptr, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
         if (showBody) KillTimer(hwnd, CONTRAST_TIMER);
-        else SetTimer(hwnd, CONTRAST_TIMER, 500, nullptr);
+        else { SetTimer(hwnd, CONTRAST_TIMER, 25, nullptr); RefreshGripContrast(); }
         previousWindow = hwnd;
         previousBody = showBody;
     }
@@ -647,7 +654,7 @@ namespace Sidebar
         using ModernPanel::White;
         hits.clear();
 
-        g.Clear(!expanded && !pulling && !sliding ? Color(255,255,0,255) : Color(0,0,0,0));
+        g.Clear(Color(0,0,0,0));
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
@@ -1308,6 +1315,32 @@ namespace Sidebar
         }
         return DefWindowProcW(h, msg, w, l);
     }
+    inline void PaintCollapsedGrip(HWND h)
+    {
+        RECT r{}; if (!GetWindowRect(h,&r)) return;
+        const int w=r.right-r.left, height=r.bottom-r.top;
+        if (w<=0 || height<=0) return;
+        HDC screen=GetDC(nullptr); if (!screen) return;
+        HDC mem=CreateCompatibleDC(screen);
+        BITMAPINFO bi{}; bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth=w; bi.bmiHeader.biHeight=-height;
+        bi.bmiHeader.biPlanes=1; bi.bmiHeader.biBitCount=32;
+        void* bits=nullptr;
+        HBITMAP bm=CreateDIBSection(screen,&bi,DIB_RGB_COLORS,&bits,nullptr,0);
+        if (mem && bm && bits) {
+            auto old=SelectObject(mem,bm);
+            if (old && old!=HGDI_ERROR) {
+                std::memset(bits,0,size_t(w)*height*4);
+                { Bitmap frame(w,height,w*4,PixelFormat32bppPARGB,static_cast<BYTE*>(bits));
+                  Graphics g(&frame); Draw(g,w,height,false); g.Flush(FlushIntentionSync); }
+                POINT dst{r.left,r.top}, src{}; SIZE size{w,height};
+                BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+                UpdateLayeredWindow(h,screen,&dst,&size,mem,&src,0,&blend,ULW_ALPHA);
+                SelectObject(mem,old);
+            }
+        }
+        if (bm) DeleteObject(bm); if (mem) DeleteDC(mem); ReleaseDC(nullptr,screen);
+    }
     inline LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM w, LPARAM l)
     {
         switch (msg)
@@ -1340,7 +1373,8 @@ namespace Sidebar
             RECT r{};
             GetClientRect(h, &r);
 
-            if (r.right > 0 && r.bottom > 0)
+            if (!expanded && !pulling && !sliding) PaintCollapsedGrip(h);
+            else if (r.right > 0 && r.bottom > 0)
             {
                 const bool glass = AcrylicSurface::Active(h);
 
@@ -1635,7 +1669,7 @@ namespace Sidebar
         }
 
         hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             L"PaperMessSidebar",
             L"PaperMess",
             WS_POPUP | WS_CLIPCHILDREN,
@@ -1649,7 +1683,8 @@ namespace Sidebar
             return false;
         }
 
-        AcrylicSurface::NoChrome(hwnd);
+        const DWORD noBorder = 0xFFFFFFFEu;
+        DwmSetWindowAttribute(hwnd, 34, &noBorder, sizeof(noBorder));
         UpdateSidebarAcrylic(true);
         Layout();
 
