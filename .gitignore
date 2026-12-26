@@ -1,4 +1,4 @@
-﻿build/
+build/
 out/
 .vs/
 .vscode/
@@ -6,3 +6,6 @@ out/
 *.exe
 *.pdb
 outputs/
+build_resize_check/
+
+build_commit_trial/

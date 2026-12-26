@@ -1,8 +1,7 @@
-﻿#include "app/AppContext.h"
+#include "app/AppContext.h"
 #include "ui/ModernPanel.h"
 #include "render/NoteRenderer.h"
 #include "render/SharedGpuRenderer.h"
-#include "render/PaperMesh.h"
 #include "workspace/PaperPersistence.h"
 #include "image/ImageNoteActions.h"
 #include <shellapi.h>
@@ -16,6 +15,37 @@ bool IsLiveNote(Note *note)
     }
 
     return false;
+}
+
+namespace {
+constexpr UINT_PTR ResizeTimer = 0x504D;
+void ApplyResize(Note &note)
+{
+            POINT cursor{};
+            GetCursorPos(&cursor);
+
+            double dx =
+                cursor.x - note.resizeStart.x;
+
+            double dy =
+                cursor.y - note.resizeStart.y;
+
+            double c = std::cos(note.angle);
+            double s = std::sin(note.angle);
+
+            double localX = c * dx + s * dy;
+            double localY = -s * dx + c * dy;
+
+            const auto delta = PaperInteraction::ResizeDelta(note.resizeGrip, localX, localY);
+            const int width = note.resizeStartWidth + static_cast<int>(std::lround(delta.width));
+            const int height = note.resizeStartHeight + static_cast<int>(std::lround(delta.height));
+
+            SetNoteSize(note, width, height);
+
+            if (g_formatTarget == &note)
+                UpdateFormatPanelFromNote(note);
+
+}
 }
 
 LRESULT CALLBACK NoteProc(
@@ -50,39 +80,6 @@ LRESULT CALLBACK NoteProc(
 
     switch (message)
     {
-    case WM_NCHITTEST:
-    {
-        // A single HWND must leave the soft shadow visible, but the shadow
-        // itself must not steal clicks from applications underneath.
-        // Keep the whole canvas drawable; return HTCLIENT only for the
-        // actual curved paper mesh (including rotation).
-        if (g_clickThrough)
-            return HTTRANSPARENT;
-        RECT bounds{};
-        if (!GetWindowRect(hwnd, &bounds))
-            return HTNOWHERE;
-        const PaperMesh::Vec2 cursor{
-            double(GET_X_LPARAM(lParam) - bounds.left),
-            double(GET_Y_LPARAM(lParam) - bounds.top)};
-        const auto mesh = PaperMesh::Build(note->width, note->height,
-                                          MARGIN, note->bending, note->angle,
-                                          bounds.right - bounds.left);
-        for (const auto &t : mesh.triangles)
-        {
-            const auto &a = mesh.vertices[t.a].screen;
-            const auto &b = mesh.vertices[t.b].screen;
-            const auto &c = mesh.vertices[t.c].screen;
-            const double area = PaperMesh::Cross(a, b, c);
-            if (std::abs(area) < 1e-10)
-                continue;
-            const double wa = PaperMesh::Cross(b, c, cursor) / area;
-            const double wb = PaperMesh::Cross(c, a, cursor) / area;
-            const double wc = 1.0 - wa - wb;
-            if (wa >= 0 && wb >= 0 && wc >= 0)
-                return HTCLIENT;
-        }
-        return HTTRANSPARENT;
-    }
     case WM_SETCURSOR:
     {
         if (LOWORD(lParam) == HTCLIENT)
@@ -188,6 +185,7 @@ LRESULT CALLBACK NoteProc(
             note->resizeStart = cursor;
             note->resizeStartWidth = note->width;
             note->resizeStartHeight = note->height;
+            note->resizeTimerActive = SetTimer(hwnd, ResizeTimer, 16, nullptr) != 0;
             SetCapture(hwnd);
             return 0;
         }
@@ -244,30 +242,9 @@ LRESULT CALLBACK NoteProc(
         }
         if (note->resizing)
         {
-            POINT cursor{};
-            GetCursorPos(&cursor);
-
-            double dx =
-                cursor.x - note->resizeStart.x;
-
-            double dy =
-                cursor.y - note->resizeStart.y;
-
-            double c = std::cos(note->angle);
-            double s = std::sin(note->angle);
-
-            double localX = c * dx + s * dy;
-            double localY = -s * dx + c * dy;
-
-            const auto delta = PaperInteraction::ResizeDelta(note->resizeGrip, localX, localY);
-            const int width = note->resizeStartWidth + static_cast<int>(std::lround(delta.width));
-            const int height = note->resizeStartHeight + static_cast<int>(std::lround(delta.height));
-
-            SetNoteSize(*note, width, height);
-
-            if (g_formatTarget == note)
-                UpdateFormatPanelFromNote(*note);
-
+            // Coalesce mouse events; the timer samples the latest cursor.
+            if (!note->resizeTimerActive)
+                ApplyResize(*note);
             return 0;
         }
 
@@ -344,6 +321,15 @@ LRESULT CALLBACK NoteProc(
         return 0;
     }
 
+    case WM_TIMER:
+        if (wParam == ResizeTimer)
+        {
+            if (note->resizing) ApplyResize(*note);
+            else { KillTimer(hwnd, ResizeTimer); note->resizeTimerActive = false; }
+            return 0;
+        }
+        break;
+
     case WM_LBUTTONUP:
     {
         if (note->imageEditing)
@@ -353,6 +339,10 @@ LRESULT CALLBACK NoteProc(
                 ReleaseCapture();
             return 0;
         }
+        const bool wasResizing = note->resizing;
+        if (note->resizing) ApplyResize(*note);
+        KillTimer(hwnd, ResizeTimer);
+        note->resizeTimerActive = false;
         const bool storeDrop = note->dragging && SidebarDropCandidate(*note);
         if (note->dragging && !storeDrop)
             WindowAttachments::BindAtDrop(*note);
@@ -363,6 +353,7 @@ LRESULT CALLBACK NoteProc(
         note->dragging = false;
         note->rotating = false;
         note->resizing = false;
+        if (wasResizing) RenderNote(*note);
 
         if (GetCapture() == hwnd)
             ReleaseCapture();
@@ -416,6 +407,8 @@ LRESULT CALLBACK NoteProc(
     }
 
     case WM_CANCELMODE:
+        KillTimer(hwnd, ResizeTimer);
+        note->resizeTimerActive = false;
         if (note->imageEditing)
         {
             PaperImage::EndImageEdit(*note);
@@ -432,6 +425,8 @@ LRESULT CALLBACK NoteProc(
         return 0;
 
     case WM_CAPTURECHANGED:
+        KillTimer(hwnd, ResizeTimer);
+        note->resizeTimerActive = false;
         if (note->imageEditing)
         {
             PaperImage::FinishImageGesture(*note);
@@ -663,6 +658,8 @@ LRESULT CALLBACK NoteProc(
     break;
 
     case WM_NCDESTROY:
+        KillTimer(hwnd, ResizeTimer);
+        note->resizeTimerActive = false;
         g_textureCache.Forget(note);
         SharedGpu::Forget(note);
         SidebarCancelDrag(*note);
@@ -676,8 +673,13 @@ LRESULT CALLBACK NoteProc(
         note->editing = false;
         note->selectingText = false;
 
-        note->shadowReady = false;
-        note->shadow = nullptr;
+        if (note->shadow)
+        {
+            HWND shadow = note->shadow;
+            note->shadow = nullptr;
+            note->shadowReady = false;
+            DestroyWindow(shadow);
+        }
 
         SetWindowLongPtrW(
             hwnd,
@@ -748,7 +750,7 @@ bool AttachNoteView(Note &note)
     const POINT center = note.center;
     const int canvas = CanvasFor(note);
     note.hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+        ((!_wgetenv(L"PAPERMESS_LEGACY_BACKEND") && SharedGpu::Available()) ? WS_EX_NOREDIRECTIONBITMAP : WS_EX_LAYERED) | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
             (g_clickThrough ? WS_EX_TRANSPARENT : 0),
         NOTE_CLASS, L"PaperMess Note", WS_POPUP,
         center.x - canvas / 2, center.y - canvas / 2, canvas, canvas,
@@ -757,6 +759,29 @@ bool AttachNoteView(Note &note)
         return false;
     DragAcceptFiles(note.hwnd, TRUE);
 
+    note.shadow = CreateWindowExW(
+        WS_EX_LAYERED |
+            WS_EX_TOPMOST |
+            WS_EX_TOOLWINDOW |
+            WS_EX_TRANSPARENT |
+            WS_EX_NOACTIVATE,
+        NOTE_CLASS,
+        L"",
+        WS_POPUP,
+        center.x - canvas / 2,
+        center.y - canvas / 2,
+        canvas,
+        canvas,
+        nullptr,
+        nullptr,
+        g_instance,
+        nullptr);
+
+    if (!note.shadow)
+    {
+        DestroyWindow(note.hwnd);
+        return false;
+    }
     // Populate layered surfaces before displaying them, including on restore.
     if (!RenderNote(note))
     {
@@ -925,12 +950,13 @@ bool SetWorkspaceHidden(bool hidden)
                 ok = false;
                 continue;
             }
-            if (!n->hwnd)
+            if (!n->hwnd || !n->shadow)
             {
                 ok = false;
                 continue;
             }
             ShowWindow(n->hwnd, SW_SHOWNOACTIVATE);
+            ShowWindow(n->shadow, SW_SHOWNOACTIVATE);
             BringNoteToFront(*n);
         }
     }

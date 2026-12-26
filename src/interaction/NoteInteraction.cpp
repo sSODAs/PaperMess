@@ -1,4 +1,4 @@
-﻿#include "app/AppContext.h"
+#include "app/AppContext.h"
 #include "text/RichText.h"
 PaperInteraction::Grip GripAt(const Note &note, POINT cursor)
 {
@@ -258,6 +258,7 @@ void SetNoteSize(Note &note, int width, int height)
     note.width = width;
     note.height = height;
     ClampNoteSize(note);
+    if (oldWidth == note.width && oldHeight == note.height) return;
 
     if (!RenderNote(note))
     {

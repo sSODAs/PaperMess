@@ -1,4 +1,4 @@
-﻿#include "app/AppContext.h"
+#include "app/AppContext.h"
 #include "render/NoteRenderer.h"
 #include "render/SharedGpuRenderer.h"
 #include "text/RichText.h"
@@ -41,7 +41,7 @@ int RunWindowAttachmentTest()
     auto check = [&](const char *phase, bool visible, bool bound, bool wanted, bool operation = true)
     {
         WindowAttachments::Apply();
-        const bool live = n->hwnd && IsWindow(n->hwnd) && IsWindowVisible(n->hwnd);
+        const bool live = n->hwnd && n->shadow && IsWindow(n->hwnd) && IsWindow(n->shadow) && IsWindowVisible(n->hwnd);
         bool ok = operation && (visible ? live : (!n->hwnd && !n->shadow && !n->bendingClock)) && bool(n->targetWindow) == bound && n->wantsView == wanted && n->title == L"Lifecycle test" && n->text == L"Preserved";
         if (visible && bound)
         {
@@ -124,7 +124,7 @@ int RunViewLifecycleTest()
                                entity->width == before.width && entity->height == before.height && entity->angle == before.angle &&
                                entity->restCurvature == before.restCurvature && entity->center.x == before.center.x && entity->center.y == before.center.y;
         const auto resources = PaperBenchmark::Sample();
-        const bool attached = gone && AttachNoteView(*entity) && IsWindow(entity->hwnd) && !entity->shadow;
+        const bool attached = gone && AttachNoteView(*entity) && IsWindow(entity->hwnd) && IsWindow(entity->shadow);
         Workspace restored;
         Bytes after;
         const bool equal = attached && WorkspaceStore::Capture(restored) && Encode(restored, after) && after == expected;
@@ -193,7 +193,7 @@ int RunLazyResourceTest()
             Bytes bytes;
             const bool equal = WorkspaceStore::Capture(ws) && Encode(ws, bytes) && bytes == expected;
             const auto r = Sample();
-            const bool ok = operation && int(g_notes.size()) == count && views == expectedViews && shadows == 0 && equal && timers && r.valid;
+            const bool ok = operation && int(g_notes.size()) == count && views == expectedViews && shadows == expectedViews && equal && timers && r.valid;
             out << count << ',' << cycle << ',' << name << ',' << views << ',' << shadows << ',' << r.user << ',' << r.gdi << ',' << r.workingMiB << ',' << r.privateMiB << ',' << equal << ',' << timers << ',' << (ok ? "ok" : "failed") << '\n';
             out.flush();
             return ok && bool(out);
@@ -851,25 +851,8 @@ int RunGpuRenderTest()
             GetWindowRect(secondView.hwnd, &rect);
             POINT inside{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
             POINT outside{rect.left + 1, rect.top + 1};
-            HRGN regionProbe = CreateRectRgn(0, 0, 0, 0);
-            const int regionKind = GetWindowRgn(secondView.hwnd, regionProbe);
-            const bool regionInside = PtInRegion(regionProbe, inside.x - rect.left, inside.y - rect.top) != FALSE;
-            const bool regionOutside = PtInRegion(regionProbe, outside.x - rect.left, outside.y - rect.top) != FALSE;
-            DeleteObject(regionProbe);
-            const HWND insideHit = WindowFromPoint(inside);
-            const HWND outsideHit = WindowFromPoint(outside);
-            const auto hitReply = SendMessageW(secondView.hwnd, WM_NCHITTEST, 0, MAKELPARAM(inside.x, inside.y));
-            const auto outsideReply = SendMessageW(secondView.hwnd, WM_NCHITTEST, 0, MAKELPARAM(outside.x, outside.y));
-            check("composition_input_region", insideHit == secondView.hwnd &&
-                                                  outsideHit != secondView.hwnd,
-                  "inside=" + std::to_string(uintptr_t(insideHit)) +
-                  ";outside=" + std::to_string(uintptr_t(outsideHit)) +
-                  ";self=" + std::to_string(uintptr_t(secondView.hwnd)) +
-                  ";kind=" + std::to_string(regionKind) +
-                  ";regionInside=" + std::to_string(regionInside) +
-                  ";regionOutside=" + std::to_string(regionOutside) +
-                  ";hit=" + std::to_string(hitReply) +
-                  ";outsideHit=" + std::to_string(outsideReply));
+            check("composition_input_region", WindowFromPoint(inside) == secondView.hwnd &&
+                                                  WindowFromPoint(outside) != secondView.hwnd && WindowFromPoint(outside) != secondView.shadow);
             // Screen probe confirms actual compositor content, not only successful HRESULTs.
             // This is a diagnostic-only CPU screen sample, not a production readback.
             DwmFlush();
@@ -885,6 +868,47 @@ int RunGpuRenderTest()
             secondView.angle = .24;
             check("independent_pin_rotation", RenderNote(secondView) && SharedGpu::GetStats().presentations == prior.presentations + 1 &&
                                                   SharedGpu::GetStats().readbacks == prior.readbacks && SharedGpu::GetStats().pins == 2);
+            if (!_wgetenv(L"PAPERMESS_LEGACY_BACKEND"))
+            {
+                const auto startStats = SharedGpu::GetStats();
+                HWND backdrop = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP|SS_WHITERECT, work.left+360,work.top+0,640,560,nullptr,nullptr,g_instance,nullptr);
+                if (!backdrop) { check("native_backdrop",false); } else ShowWindow(backdrop,SW_SHOWNOACTIVATE); SetWindowPos(backdrop,secondView.shadow,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); UpdateWindow(backdrop); DwmFlush();
+                bool ok = true;
+                int black = 0, sampled = 0, native = 0;
+                std::ofstream frames("outputs/native_motion_frames.csv");
+                frames << "frame,angle,width,height,black_samples,native_style,render_ok\n";
+                for (int i=0;i<120;++i)
+                {
+                    MSG message{}; while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){ if(message.message==WM_QUIT){ok=false;break;} TranslateMessage(&message); DispatchMessageW(&message); }
+                    if(!ok || !IsWindow(secondView.hwnd)) break;
+                    secondView.angle = i * 6.28318530718 / 120;
+                    secondView.width = 180 + (i % 30)*4;
+                    secondView.height = 160 + (i % 24)*4;
+                    secondView.resizing = i < 119;
+                    bool rendered = RenderNote(secondView);
+                    DwmFlush();
+                    RECT r{}; GetWindowRect(secondView.hwnd,&r);
+                    int style = (GetWindowLongPtrW(secondView.hwnd,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP)!=0;
+                    native += style;
+                    auto mesh = PaperMesh::Build(secondView.width,secondView.height,MARGIN,secondView.bending,secondView.angle,r.right-r.left);
+                    HDC screen = GetDC(nullptr);
+                    int bad=0;
+                    if(screen){
+                        for(const auto &v:mesh.vertices){
+                            int x=int(v.screen.x),y=int(v.screen.y);
+                            COLORREF p=GetPixel(screen,r.left+x,r.top+y);
+                            if(p!=CLR_INVALID){++sampled;if(GetRValue(p)<12&&GetGValue(p)<12&&GetBValue(p)<12)++bad;}
+                        }
+                        ReleaseDC(nullptr,screen);
+                    }
+                    black+=bad; ok=ok&&rendered&&style;
+                    frames<<i<<','<<secondView.angle<<','<<secondView.width<<','<<secondView.height<<','<<bad<<','<<style<<','<<rendered<<'\n';
+                }
+                check("native_motion_presentation",ok && SharedGpu::GetStats().presentations==startStats.presentations+120 && SharedGpu::GetStats().readbacks==startStats.readbacks);
+                DestroyWindow(backdrop);
+                check("native_motion_screen_sampling",sampled>0 && black==0,"black_edge_samples="+std::to_string(black)+";samples="+std::to_string(sampled));
+            }
+
             DeleteNote(&secondView);
         }
         check("release_one_pin_keeps_other", SharedGpu::GetStats().pins == 1 && first.hwnd != nullptr);
@@ -895,7 +919,9 @@ int RunGpuRenderTest()
         check("cpu_fallback_presents", RenderNote(view) && view.shadowReady && SharedGpu::GetStats().frames == count);
         SharedGpu::enabled = true;
         view.angle = .19;
-        check("gpu_resume_and_detach", RenderNote(view) && SharedGpu::GetStats().frames > count &&
+        const bool resumed = RenderNote(view);
+        if (!_wgetenv(L"PAPERMESS_LEGACY_BACKEND")) check("native_backend_recovery", resumed && (GetWindowLongPtrW(view.hwnd,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP) && !(GetWindowLongPtrW(view.hwnd,GWL_EXSTYLE)&WS_EX_LAYERED), "style="+std::to_string(GetWindowLongPtrW(view.hwnd,GWL_EXSTYLE)));
+        check("gpu_resume_and_detach", resumed && SharedGpu::GetStats().frames > count &&
                                            DetachNoteView(view) && SharedGpu::GetStats().textures == 0 && SharedGpu::GetStats().pins == 0);
         g_notes.clear();
     }

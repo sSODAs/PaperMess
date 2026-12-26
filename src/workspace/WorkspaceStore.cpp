@@ -1,4 +1,4 @@
-﻿#include "workspace/WorkspaceStore.h"
+#include "workspace/WorkspaceStore.h"
 #include "text/RichText.h"
 #include <fstream>
 namespace WorkspaceStore
@@ -238,7 +238,7 @@ int RunStartupRestoreTest()
         const std::u16string savedTitle(title.begin(),title.end());
         const auto rec=std::find_if(decoded.begin(),decoded.end(),[&](const auto& r){return r.title==savedTitle;});
         Note* n=it==g_notes.end()?nullptr:it->get();
-        const bool visible=n&&n->hwnd&&IsWindow(n->hwnd)&&IsWindowVisible(n->hwnd);
+        const bool visible=n&&n->hwnd&&n->shadow&&IsWindow(n->hwnd)&&IsWindow(n->shadow)&&IsWindowVisible(n->hwnd);
         const bool stored=n&&!n->wantsView&&!n->hwnd&&!n->shadow;
         const bool cleared=n&&!n->targetWindow;
         const bool content=n&&rec!=decoded.end()&&n->folder==1&&n->floating==c.floating&&

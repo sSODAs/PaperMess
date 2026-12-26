@@ -1,4 +1,4 @@
-﻿#include "app/AppContext.h"
+#include "app/AppContext.h"
 #include <map>
 #include "ui/ModernPanel.h"
 #include "workspace/PaperPersistence.h"
@@ -437,6 +437,9 @@ namespace Sidebar
     {
         if (!IsWindow(hwnd) || !IsWindow(n.hwnd) ||
             !(GetWindowLongPtrW(n.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            return false;
+        if (n.shadowReady && IsWindow(n.shadow) &&
+            GetWindow(n.hwnd, GW_HWNDNEXT) != n.shadow)
             return false;
         for (HWND h = GetWindow(hwnd, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
             if (h == n.hwnd)
@@ -1877,7 +1880,7 @@ namespace Sidebar
                                             result |= 2048;
                                         Extract(n, motion);
                                         RECT paperRect{};
-                                        const bool extracted = n.hwnd && n.wantsView && n.dragging &&
+                                        const bool extracted = n.hwnd && n.shadow && n.wantsView && n.dragging &&
                                                                GetCapture() == n.hwnd && incoming == &n && DragPairAboveDrawer(n) &&
                                                                GetWindowRect(n.hwnd, &paperRect) &&
                                                                std::abs((paperRect.left + paperRect.right) / 2 - motion.x) <= 1 &&

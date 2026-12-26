@@ -1,4 +1,4 @@
-﻿#include "render/NoteRenderer.h"
+#include "render/NoteRenderer.h"
 #include "image/ImageTexture.h"
 #include "render/SharedGpuRenderer.h"
 #include "render/PaperMesh.h"
@@ -15,6 +15,11 @@ int CanvasFor(const Note &note)
         static_cast<int>(std::ceil(diagonal + 96.0));
 
     canvas = std::max(PAPER_CANVAS, canvas);
+    // Bucket canvas sizes to avoid reallocating on every resize step.
+    canvas = ((canvas + 63) / 64) * 64;
+    RECT current{};
+    if ((note.resizing || note.bendingClock) && note.hwnd && GetWindowRect(note.hwnd, &current))
+        canvas = std::max(canvas, int(current.right - current.left));
 
     if (canvas & 1)
         ++canvas;
@@ -44,10 +49,39 @@ void ClampNoteSize(Note &note)
 // Shadow sync
 // --------------------------------------------------
 
-void SyncShadow(Note &)
+void SyncShadow(Note &note)
 {
-    // Shadow is now the back visual inside the same HWND, not a companion
-    // top-level window. No cross-window Z-order or bounds synchronization.
+    if (g_layerPairUpdate || !note.shadow || !note.hwnd)
+        return;
+
+    if (!note.shadowReady ||
+        !IsWindowVisible(note.hwnd))
+    {
+        if (IsWindowVisible(note.shadow))
+            ShowWindow(note.shadow, SW_HIDE);
+        return;
+    }
+
+    RECT bounds{};
+
+    if (!GetWindowRect(note.hwnd, &bounds))
+        return;
+
+    RECT shadowBounds{};
+    if (GetWindowRect(note.shadow, &shadowBounds) && EqualRect(&bounds, &shadowBounds) &&
+        IsWindowVisible(note.shadow) && GetWindow(note.hwnd, GW_HWNDNEXT) == note.shadow &&
+        ((GetWindowLongPtrW(note.hwnd, GWL_EXSTYLE) ^ GetWindowLongPtrW(note.shadow, GWL_EXSTYLE)) & WS_EX_TOPMOST) == 0)
+        return;
+    SetWindowPos(
+        note.shadow,
+        note.hwnd,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        SWP_NOACTIVATE |
+            SWP_NOOWNERZORDER |
+            SWP_SHOWWINDOW);
 }
 
 // --------------------------------------------------
@@ -228,22 +262,18 @@ bool RenderNote(Note &note)
             note.shadowStamp.reset();
             return false;
         }
-        // A single premultiplied-ARGB layered bitmap: paper source-over shadow.
-        // Recalculate the shadow when needed; the CPU fallback never owns a
-        // second HWND or depends on a GPU surface surviving device loss.
-        const auto mesh = PaperMesh::Build(width, height, MARGIN, note.bending, note.angle, canvas);
-        auto paper = PaperMesh::RasterPaper(mesh, texture->data(), width, height, MARGIN, canvas, !preview);
-        const auto shade = PaperMesh::RasterShadow(mesh, canvas);
-        for (size_t i = 0; i < paper.size(); ++i)
+
+        const bool cpuReuse = reuse && note.shadowReady;
+
+        if (shadowKey.curved)
+            result = PaperMesh::Present(note.hwnd, note.shadow, screenDC, texture->data(), width, height, MARGIN,
+                                        note.bending, note.angle, canvas, &destination, note.shadowReady, cpuReuse, !preview);
+        else
         {
-            const unsigned a = paper[i] >> 24;
-            const unsigned shadowA = shade[i] >> 24;
-            const unsigned behind = (shadowA * (255 - a) + 127) / 255;
-            paper[i] = (paper[i] & 0x00FFFFFFu) | ((a + behind) << 24);
+            result = PaperRotation::Present(note.hwnd, screenDC, texture->data(), width, height, note.angle, canvas, &destination);
+            if (result && !cpuReuse)
+                note.shadowReady = PaperMaterial::RenderShadow(note.shadow, screenDC, width, height, MARGIN, note.angle, canvas, &destination);
         }
-        result = PaperRotation::Present(note.hwnd, screenDC, paper.data(),
-                                        canvas, canvas, 0.0, canvas, &destination);
-        note.shadowReady = result;
     }
     if (result)
     {
