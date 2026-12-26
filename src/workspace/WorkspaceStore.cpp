@@ -1,6 +1,8 @@
 #include "workspace/WorkspaceStore.h"
 #include "text/RichText.h"
+#include <chrono>
 #include <fstream>
+#include <future>
 namespace WorkspaceStore
 {
     using namespace PaperPersistence;
@@ -8,6 +10,41 @@ namespace WorkspaceStore
     inline Bytes lastGood;
     bool enabled = false;
     static bool repair = false;
+
+    // At most one background auto-save. Both writers use the same .tmp names, so
+    // every synchronous save waits for this one first.
+    static std::future<bool> pendingWrite;
+    static Bytes pendingBytes;
+
+    static bool WriteSnapshot(const std::filesystem::path &folder, const Bytes &backup, const Bytes &bytes)
+    {
+        return AtomicWrite(folder / L"workspace.backup.pmws", backup) &&
+               AtomicWrite(folder / L"workspace.pmws", bytes);
+    }
+
+    // UI thread only. lastGood advances only after the write succeeded.
+    static void FinishWrite(bool wait)
+    {
+        if (!pendingWrite.valid() ||
+            (!wait && pendingWrite.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
+            return;
+        if (pendingWrite.get())
+        {
+            lastGood = std::move(pendingBytes);
+            repair = false;
+        }
+        else
+            OutputDebugStringW(L"PaperMess: auto-save failed.\n");
+        pendingBytes.clear();
+    }
+
+    static bool Interacting()
+    {
+        for (const auto &n : g_notes)
+            if (n->dragging || n->rotating || n->resizing || n->bendingClock)
+                return true;
+        return false;
+    }
 
     static_assert(PaperFormat::MIN_SIZE == 144 && PaperFormat::MAX_SIZE == 624);
     static_assert(std::size(PaperFormat::FONTS) == 6 && COLOR_COUNT == 5);
@@ -165,6 +202,7 @@ namespace WorkspaceStore
 bool SaveWorkspace()
 {
     using namespace WorkspaceStore;
+    FinishWrite(true);
     if (!enabled)
         return true;
     PaperPersistence::Workspace ws;
@@ -174,13 +212,44 @@ bool SaveWorkspace()
     if (!repair && bytes == lastGood)
         return true;
     // Backup is always a previously validated snapshot, not an unchecked primary file.
-    const auto &backup = lastGood.empty() ? bytes : lastGood;
-    if (!PaperPersistence::AtomicWrite(dir / L"workspace.backup.pmws", backup))
-        return false;
-    if (!PaperPersistence::AtomicWrite(dir / L"workspace.pmws", bytes))
+    if (!WriteSnapshot(dir, lastGood.empty() ? bytes : lastGood, bytes))
         return false;
     lastGood = std::move(bytes);
     repair = false;
+    return true;
+}
+
+// Periodic save. Two flushed writes took ~19 ms (45 ms worst) on the UI thread,
+// a visible hitch every 2 s, so the disk work runs on a background thread.
+bool AutoSaveWorkspace()
+{
+    using namespace WorkspaceStore;
+    FinishWrite(false);
+    if (!enabled || pendingWrite.valid())
+        return true; // Still writing: the next tick picks up newer changes.
+    // Leave an active gesture alone, but never postpone for more than 30 s.
+    static int postponed = 0;
+    if (Interacting() && ++postponed < 15)
+        return true;
+    postponed = 0;
+    PaperPersistence::Workspace ws;
+    PaperPersistence::Bytes bytes;
+    if (!Capture(ws) || !PaperPersistence::Encode(ws, bytes))
+        return false;
+    if (!repair && bytes == lastGood)
+        return true;
+    pendingBytes = bytes;
+    try
+    {
+        pendingWrite = std::async(std::launch::async,
+                                  [folder = dir, backup = lastGood.empty() ? bytes : lastGood, data = std::move(bytes)]
+                                  { return WriteSnapshot(folder, backup, data); });
+    }
+    catch (const std::system_error &)
+    {
+        pendingBytes.clear();
+        return SaveWorkspace(); // No thread available: save synchronously.
+    }
     return true;
 }
 
@@ -273,7 +342,8 @@ int RunCrashRecoveryTest(bool writer)
         WorkspaceStore::enabled = true;
         if (!SaveWorkspace()) return 3;
         g_notes[0]->text = L"Latest saved snapshot";
-        if (!SaveWorkspace()) return 3;
+        if (!AutoSaveWorkspace()) return 3;
+        WorkspaceStore::FinishWrite(true);
         g_notes[0]->text = L"Unsaved edit";
         { std::ofstream ready(WorkspaceStore::dir / L"ready"); ready << "ready"; }
         Sleep(INFINITE); // Parent terminates this process, no normal shutdown.

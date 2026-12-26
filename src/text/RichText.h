@@ -324,19 +324,24 @@ namespace RichText
         if (pos > 0 && pos < n.text.size() && n.text[pos] >= 0xDC00 && n.text[pos] <= 0xDFFF && n.text[pos-1] >= 0xD800 && n.text[pos-1] <= 0xDBFF) --pos;
         return pos;
     }
+    inline ComPtr<ID2D1DCRenderTarget> paintTarget; // Reused across texture builds.
+
     inline bool Draw(HDC dc, Note &n, const uint32_t *pixels)
     {
         Sync(n);
+        // An empty note that is not being edited has no glyphs, caret or selection.
+        if (n.text.empty() && !n.editing && g_formatTarget != &n)
+            return true;
         Layout l;
         if (!MakeLayout(n, l))
             return false;
-        ComPtr<ID2D1DCRenderTarget> target;
         // Software: the result is read back from a GDI DIB anyway, so a hardware
         // render target only adds a second GPU device/surface per texture build.
         auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                                                   D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
-        if (FAILED(drawing->CreateDCRenderTarget(&props, target.GetAddressOf())))
+        if (!paintTarget && FAILED(drawing->CreateDCRenderTarget(&props, paintTarget.GetAddressOf())))
             return false;
+        ComPtr<ID2D1DCRenderTarget> target = paintTarget;
         RECT full{0, 0, n.width, n.height};
         GdiFlush();
         if (FAILED(target->BindDC(dc, &full)))
@@ -409,7 +414,10 @@ namespace RichText
             }
         }
         target->PopAxisAlignedClip();
-        return SUCCEEDED(target->EndDraw());
+        const bool drawn = SUCCEEDED(target->EndDraw());
+        if (!drawn)
+            paintTarget.Reset(); // Recreate after device loss or any other failure.
+        return drawn;
     }
     inline size_t Hit(const Note &n, POINT screen)
     {

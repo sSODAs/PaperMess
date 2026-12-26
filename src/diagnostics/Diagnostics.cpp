@@ -422,6 +422,92 @@ int RunPerformanceBaseline(bool cached, const wchar_t *output)
 }
 
 // --------------------------------------------------
+// Interactive drag and resize timing for one synthetic note. Never opens the
+// production workspace. Drag pacing also lands in outputs/frame_pacing.csv.
+int RunInteractionBenchmark()
+{
+    using namespace PaperBenchmark;
+    std::error_code ec;
+    std::filesystem::create_directories(L"outputs", ec);
+    std::ofstream out(std::filesystem::path(L"outputs/interaction_benchmark.csv"), std::ios::trunc);
+    if (!out)
+        return 2;
+    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms\n";
+    g_clickThrough = true;
+    RECT work{};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+        return 3;
+    auto n = std::make_unique<Note>();
+    n->text = L"PaperMess interaction benchmark\nDrag and resize";
+    n->width = n->height = 600;
+    if (!CreateNoteWindow(std::move(n), POINT{(work.left + work.right) / 2, (work.top + work.bottom) / 2}))
+        return 3;
+    Note &note = *g_notes[0];
+    if (!Wait(500))
+        return 3;
+    auto pumpFor = [](double ms)
+    {
+        const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms));
+        do
+        {
+            if (!Pump())
+                return false;
+            MsgWaitForMultipleObjectsEx(0, nullptr, 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        } while (Clock::now() < until);
+        return true;
+    };
+    auto run = [&](const char *name, double duration, auto &&step)
+    {
+        enabled = true;
+        for (auto &s : stats)
+            s.Reset();
+        const auto start = Clock::now();
+        double elapsed = 0.;
+        while ((elapsed = Millis(Clock::now() - start)) < duration)
+        {
+            step(elapsed);
+            if (!pumpFor(8.))
+                return false;
+        }
+        const auto &render = stats[static_cast<size_t>(Kind::Render)];
+        const double seconds = Millis(Clock::now() - start) / 1000.;
+        out << name << ',' << render.count << ',' << double(render.count) / seconds << ','
+            << render.Mean() << ',' << render.P95() << ',' << render.maximum << '\n';
+        enabled = false;
+        return true;
+    };
+
+    RECT origin{};
+    GetWindowRect(note.hwnd, &origin);
+    ResetDragMotion(note);
+    bool ok = run("drag", 5000., [&](double t)
+                  {
+        RECT previous{};
+        GetWindowRect(note.hwnd, &previous);
+        const int x = origin.left + int(std::lround(220. * std::sin(t * .005)));
+        const int y = origin.top + int(std::lround(90. * std::sin(t * .0037)));
+        SetWindowPos(note.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        ApplyMovePeel(note, double(x) - previous.left, double(y) - previous.top); });
+    FinishPeelGesture(note);
+    ok = ok && pumpFor(3000.);
+    ShutdownRenderScheduler(); // Flush the drag frame pacing before resizing.
+
+    note.resizing = true;
+    ok = ok && run("resize", 5000., [&](double t)
+                   { SetNoteSize(note, 600 + int(std::lround(220. * std::sin(t * .004))),
+                                 600 + int(std::lround(180. * std::sin(t * .0029)))); });
+    note.resizing = false;
+    RenderNote(note);
+
+    for (auto &item : g_notes)
+        if (IsWindow(item->hwnd))
+            DestroyWindow(item->hwnd);
+    g_notes.clear();
+    ShutdownRenderScheduler();
+    return ok && out ? 0 : 4;
+}
+
+// --------------------------------------------------
 int RunSchedulerTest()
 {
     using namespace PaperBenchmark;
@@ -475,6 +561,27 @@ int RunSchedulerTest()
     for (auto &n : g_notes)
         settled = settled && !PaperPeel::NeedsTick(n->peel, n->bending) && !n->bendingClock;
     check("physics_settled", settled && RenderSchedulerFrames() > before && RenderSchedulerPending() == 0 && !RenderSchedulerRunning());
+    {
+        // Live resize is sampled by the frame clock, not by window messages.
+        // Offsetting resizeStart from the real cursor simulates a held drag
+        // without moving the user's mouse.
+        Note &n = *g_notes[0];
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        n.angle = 0.;
+        n.resizeGrip = PaperInteraction::Grip::ResizeRight;
+        n.resizeStartWidth = n.width;
+        n.resizeStartHeight = n.height;
+        n.resizeStart = {cursor.x - 120, cursor.y};
+        const int startWidth = n.width;
+        n.resizing = true;
+        StartResizePacing(n);
+        const bool armed = n.resizeTimerActive && RenderSchedulerRunning();
+        const bool grew = Wait(200) && n.width > startWidth;
+        n.resizing = false;
+        StopResizePacing(n);
+        check("resize_paced_by_frame_clock", armed && grew && !RenderSchedulerRunning());
+    }
     for (auto &n : g_notes)
     {
         QueueAnimationRender(*n);

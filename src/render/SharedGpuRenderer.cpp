@@ -473,6 +473,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 D3D11_RASTERIZER_DESC rs{};
                 rs.FillMode = D3D11_FILL_SOLID;
                 rs.CullMode = D3D11_CULL_NONE;
+                rs.ScissorEnable = TRUE;
                 rs.DepthClipEnable = TRUE;
                 if (FAILED(device->CreateRasterizerState(&rs, &raster)))
                     return false;
@@ -603,10 +604,16 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             {
                 if (n <= capacity)
                     return true;
+                // Grow with headroom. Resizing a note enlarges the canvas by a few
+                // pixels per frame; allocating exactly n recreated four render
+                // targets (one of them 2n x 2n) on every frame, causing multi-
+                // hundred-millisecond stalls. Targets are only read with Load()
+                // and explicit viewports, so oversized targets are safe.
+                const int cap = (n + 255) & ~255;
                 ReleaseScratch();
-                if (!MakeTarget(high, n * 2) || !MakeTarget(output, n) || !MakeTarget(maskA, n) || !MakeTarget(maskB, n))
+                if (!MakeTarget(high, cap * 2) || !MakeTarget(output, cap) || !MakeTarget(maskA, cap) || !MakeTarget(maskB, cap))
                     return false;
-                capacity = n;
+                capacity = cap;
                 return true;
             }
             bool Texture(Note &note, const uint32_t *pixels, bool cacheable, bool hit, CachedTexture &temp, ID3D11ShaderResourceView *&srv)
@@ -665,6 +672,19 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 ctx->PSSetShaderResources(0, 1, &empty);
                 ctx->OMSetRenderTargets(0, nullptr, nullptr);
             }
+            // Canvas-space bounds of everything the current frame can touch. The
+            // canvas is far larger than the paper, and the blur passes are the
+            // most expensive GPU work, so only shade inside these bounds.
+            D3D11_RECT area{};
+            void SetArea(double left, double top, double right, double bottom, int canvas)
+            {
+                // Covers two 5-texel blur passes per axis with room to spare.
+                constexpr double pad = 16.0;
+                area.left = LONG((std::max)(0.0, std::floor(left - pad)));
+                area.top = LONG((std::max)(0.0, std::floor(top - pad)));
+                area.right = LONG((std::min)(double(canvas), std::ceil(right + pad)));
+                area.bottom = LONG((std::min)(double(canvas), std::ceil(bottom + pad)));
+            }
             void Setup(Target &to, int n, ID3D11PixelShader *ps, ID3D11ShaderResourceView *src, const Params &p)
             {
                 Unbind();
@@ -675,6 +695,9 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 D3D11_VIEWPORT vp{0, 0, float(n), float(n), 0, 1};
                 ctx->RSSetViewports(1, &vp);
                 ctx->RSSetState(raster.Get());
+                const LONG k = LONG(n / int(p.geom[0])); // 2 for the supersampled target.
+                const D3D11_RECT clip{area.left * k, area.top * k, area.right * k, area.bottom * k};
+                ctx->RSSetScissorRects(1, &clip);
                 ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 ctx->PSSetShader(ps, nullptr, 0);
                 ctx->PSSetShaderResources(0, 1, &src);
@@ -733,12 +756,32 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 if (curved)
                 {
                     mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                    double left = n, top = n, right = 0, bottom = 0;
+                    for (const auto &v : mesh.vertices)
+                        for (const auto &xy : {v.screen, v.shadow})
+                        {
+                            left = (std::min)(left, double(xy.x));
+                            top = (std::min)(top, double(xy.y));
+                            right = (std::max)(right, double(xy.x));
+                            bottom = (std::max)(bottom, double(xy.y));
+                        }
+                    SetArea(left, top, right, bottom, n);
                     if (!Mesh(high, n * 2, n, mesh, false, src, p))
                         return false;
                     Screen(output, n, resolvePS.Get(), high.srv.Get(), p);
                 }
                 else
+                {
+                    const double c = std::abs(std::cos(note.angle)), s = std::abs(std::sin(note.angle));
+                    const double halfW = (c * note.width + s * note.height) * 0.5;
+                    const double halfH = (s * note.width + c * note.height) * 0.5;
+                    const double middle = n * 0.5;
+                    const double reach = PaperMaterial::SHADOW_RADIUS +
+                                         (std::max)(PaperMaterial::SHADOW_OFFSET_X, PaperMaterial::SHADOW_OFFSET_Y);
+                    SetArea(middle - halfW - reach, middle - halfH - reach,
+                            middle + halfW + reach, middle + halfH + reach, n);
                     Screen(output, n, flatPS.Get(), src, p);
+                }
                 if (!read(false))
                     return false;
                 if (!reuseShadow)
@@ -933,7 +976,8 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         SlowFrameWatch watch(n);
         auto &pin = renderer.pins[&note];
 
-        const bool geometryChanged = !reuseShadow || pin.paper.activeSize != n || pin.shadow.activeSize != n;
+        const bool canvasChanged = pin.paper.activeSize != n || pin.shadow.activeSize != n;
+        const bool geometryChanged = !reuseShadow || canvasChanged;
         reuseShadow = !geometryChanged;
         auto fail = [&]()
         {
@@ -955,7 +999,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         // wait for the compositor to process it before changing the HWND mask.
         if (HrFailed(renderer.composition->Commit(), L"Commit"))
             return fail();
-        if ((!_wgetenv(L"PAPERMESS_ASYNC_COMMIT") || geometryChanged) && HrFailed(renderer.composition->WaitForCommitCompletion(), L"WaitForCommitCompletion")) return fail();
+        // WaitForCommitCompletion blocks the UI thread until DWM has consumed the
+        // commit (~25 ms measured here), which capped dragging at ~24 fps. Only
+        // wait when the window itself is about to change size (first pin or a new
+        // 64 px canvas bucket), so HWND bounds and content stay together. Frames
+        // that only reshape paper inside the same canvas commit asynchronously.
+        // PAPERMESS_SYNC_COMMIT restores waiting on every frame for comparison.
+        static const bool syncCommit = _wgetenv(L"PAPERMESS_SYNC_COMMIT") != nullptr;
+        if ((canvasChanged || syncCommit) && HrFailed(renderer.composition->WaitForCommitCompletion(), L"WaitForCommitCompletion")) return fail();
         RECT bounds{};
         if (!GetWindowRect(note.hwnd, &bounds))
             return fail();

@@ -41,26 +41,10 @@ namespace PaperMaterial
         return (n & 65535u) / 65535.0;
     }
 
-    inline uint32_t SurfacePixel(
-        uint32_t base,
-        int x,
-        int y,
-        int width,
-        int height,
-        int margin)
+    // Lighting that depends only on the row, shared by the per-pixel and
+    // per-row shading paths.
+    inline double RowLight(int localY, int paperH)
     {
-        if (x < margin ||
-            y < margin ||
-            x >= width - margin ||
-            y >= height - margin)
-            return 0;
-
-        int localX = x - margin;
-        int localY = y - margin;
-
-        int paperW = width - margin * 2;
-        int paperH = height - margin * 2;
-
         double v =
             static_cast<double>(localY) /
             std::max(1, paperH - 1);
@@ -72,6 +56,17 @@ namespace PaperMaterial
             1.2 * (1.0 - v) +
             0.6 * std::sin(v * PAPER_PI * 0.5);
 
+        return topLight + lighting;
+    }
+
+    inline uint32_t ShadePixel(
+        uint32_t base,
+        int localX,
+        int localY,
+        int paperW,
+        int paperH,
+        double rowLight)
+    {
         double grain =
             (Noise(localX, localY) * 2.0 - 1.0) * TEXTURE_STRENGTH;
 
@@ -89,16 +84,17 @@ namespace PaperMaterial
         }
 
         double shade =
-            topLight + lighting + grain + edge;
+            rowLight + grain + edge;
 
         auto channel = [shade](uint32_t c)
         {
+            // Value is clamped to >= 0, so +0.5 and truncate rounds like lround.
             return static_cast<uint32_t>(
-                std::lround(
-                    std::clamp(
-                        c + shade,
-                        0.0,
-                        255.0)));
+                std::clamp(
+                    c + shade,
+                    0.0,
+                    255.0) +
+                0.5);
         };
 
         uint32_t r = channel((base >> 16) & 255u);
@@ -109,6 +105,51 @@ namespace PaperMaterial
                (r << 16) |
                (g << 8) |
                b;
+    }
+
+    inline uint32_t SurfacePixel(
+        uint32_t base,
+        int x,
+        int y,
+        int width,
+        int height,
+        int margin)
+    {
+        if (x < margin ||
+            y < margin ||
+            x >= width - margin ||
+            y >= height - margin)
+            return 0;
+
+        const int localY = y - margin;
+        const int paperW = width - margin * 2;
+        const int paperH = height - margin * 2;
+        return ShadePixel(base, x - margin, localY, paperW, paperH, RowLight(localY, paperH));
+    }
+
+    // Same pixels as SurfacePixel for a whole row, computing the row's sin and
+    // smoothstep once instead of once per pixel.
+    inline void SurfaceRow(
+        uint32_t base,
+        uint32_t *out,
+        int y,
+        int width,
+        int height,
+        int margin)
+    {
+        const int paperW = width - margin * 2;
+        const int paperH = height - margin * 2;
+        const int localY = y - margin;
+        if (localY < 0 || localY >= paperH || paperW <= 0)
+        {
+            std::fill(out, out + width, 0u);
+            return;
+        }
+        const double rowLight = RowLight(localY, paperH);
+        std::fill(out, out + margin, 0u);
+        for (int localX = 0; localX < paperW; ++localX)
+            out[margin + localX] = ShadePixel(base, localX, localY, paperW, paperH, rowLight);
+        std::fill(out + margin + paperW, out + width, 0u);
     }
 
     inline double BoxDistance(

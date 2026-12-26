@@ -177,6 +177,22 @@ inline void ClearWindowBinding(Note &n)
     n.targetDestroyed = false;
 }
 
+// Microseconds from the performance counter. GetTickCount64 only advances every
+// ~15.6 ms, which is too coarse to time individual animation frames.
+inline ULONGLONG NowMicros()
+{
+    static const ULONGLONG frequency = []
+    {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return ULONGLONG(f.QuadPart);
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    const ULONGLONG ticks = ULONGLONG(c.QuadPart);
+    return ticks / frequency * 1000000 + ticks % frequency * 1000000 / frequency;
+}
+
 inline HINSTANCE g_instance = nullptr;
 
 inline std::vector<std::unique_ptr<Note>> g_notes;
@@ -208,6 +224,7 @@ inline constexpr size_t MAX_NOTE_LENGTH = 4096;
 
 void CreateNote(HWND preferredHost = nullptr);
 bool SaveWorkspace();
+bool AutoSaveWorkspace();
 void DeleteNote(Note *note);
 void EditNote(Note &note);
 inline void ShowFormatPanel(Note &note);
@@ -230,6 +247,12 @@ void StopBendingTimer(Note &note);
 void StartBendingTimer(Note &note);
 void QueueAnimationRender(Note &note);
 void ForgetPendingRender(Note &note);
+void ApplyResize(Note &note);
+void StartResizePacing(Note &note);
+void StopResizePacing(Note &note);
+bool StartFramePacing();
+bool SidebarSliding();
+void SidebarSlideStep();
 void ShutdownRenderScheduler();
 bool RenderSchedulerRunning();
 size_t RenderSchedulerPending();
@@ -285,6 +308,7 @@ int RunLazyResourceTest();
 int RunRenderCacheTest();
 int RunGpuRenderTest();
 int RunSchedulerTest();
+int RunInteractionBenchmark();
 int RunInteractionPolishTest();
 namespace Sidebar { bool TestNoteSorting(); unsigned TestDrawerPolish(); }
 int RunPerformanceBaseline(bool cached, const wchar_t *output);

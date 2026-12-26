@@ -101,7 +101,10 @@ namespace PaperBending
         if (!s.active)
             return;
         s.accumulator += std::clamp(elapsed, 0., .1);
-        while (s.accumulator >= DT)
+        // Round to the nearest whole step instead of truncating. A 60 Hz frame is
+        // exactly two steps, so truncation turned every small timing jitter into
+        // alternating 1 and 3 step frames. The remainder stays within half a step.
+        while (s.accumulator >= DT * .5)
         {
             Step(s);
             s.accumulator -= DT;
