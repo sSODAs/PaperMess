@@ -6,3 +6,4 @@ out/
 *.exe
 *.pdb
 outputs/
+dist/
