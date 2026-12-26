@@ -1,4 +1,4 @@
-﻿#include "app/AppContext.h"
+#include "app/AppContext.h"
 void ApplyModernCorner(HWND hwnd)
 {
     const DWORD preference = 2; // DWMWCP_ROUND
@@ -12,16 +12,53 @@ void ApplyModernCorner(HWND hwnd)
 
 inline bool PlaceLayerPair(Note &n, HWND anchor)
 {
-    if (!IsWindow(n.hwnd))
+    if (!IsWindow(n.hwnd) || !IsWindow(n.shadow))
         return false;
     constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-    if (anchor && (!IsWindow(anchor) ||
-        (GetWindowLongPtrW(anchor, GWL_EXSTYLE) & WS_EX_TOPMOST)))
+    auto topmost = [](HWND h)
+    { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+    if (anchor && (!IsWindow(anchor) || topmost(anchor)))
         return false;
-    if (GetWindowLongPtrW(n.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
-        if (!SetWindowPos(n.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags))
-            return false;
-    return SetWindowPos(n.hwnd, anchor ? anchor : HWND_TOP, 0, 0, 0, 0, flags) != FALSE;
+    struct Guard
+    {
+        Guard() { g_layerPairUpdate = true; }
+        ~Guard() { g_layerPairUpdate = false; }
+    } guard;
+    if (topmost(n.hwnd) && !SetWindowPos(n.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags))
+        return false;
+    if (topmost(n.shadow) && !SetWindowPos(n.shadow, HWND_NOTOPMOST, 0, 0, 0, 0, flags))
+        return false;
+    HWND expected = anchor ? GetWindow(anchor, GW_HWNDNEXT) : GetTopWindow(nullptr);
+    if (!anchor)
+        while (expected && topmost(expected))
+            expected = GetWindow(expected, GW_HWNDNEXT);
+    const bool noteOK = expected == n.hwnd;
+    RECT nr{}, sr{};
+    const bool geometry = GetWindowRect(n.hwnd, &nr) && GetWindowRect(n.shadow, &sr) && EqualRect(&nr, &sr);
+    const bool shadowOK = GetWindow(n.hwnd, GW_HWNDNEXT) == n.shadow && geometry && IsWindowVisible(n.shadow);
+    if (!n.shadowReady)
+    {
+        if (IsWindowVisible(n.shadow))
+            ShowWindow(n.shadow, SW_HIDE);
+        return noteOK || SetWindowPos(n.hwnd, anchor ? anchor : HWND_TOP, 0, 0, 0, 0, flags);
+    }
+    if (noteOK && shadowOK)
+        return true;
+    if (!GetWindowRect(n.hwnd, &nr))
+        return false;
+    HDWP batch = BeginDeferWindowPos(2);
+    if (batch)
+        batch = DeferWindowPos(batch, n.hwnd, anchor ? anchor : HWND_TOP, 0, 0, 0, 0, flags);
+    if (batch)
+        batch = DeferWindowPos(batch, n.shadow, n.hwnd, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top,
+                               SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    if (batch && EndDeferWindowPos(batch))
+        return true;
+    // If batching fails, retry normally; never hide or recreate the note to fix order.
+    if (!SetWindowPos(n.hwnd, anchor ? anchor : HWND_TOP, 0, 0, 0, 0, flags))
+        return false;
+    return SetWindowPos(n.shadow, n.hwnd, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW) != FALSE;
 }
 namespace DesktopLayers
 {
@@ -42,7 +79,7 @@ namespace DesktopLayers
         return lstrcmpW(cls, L"Progman") == 0 ||
                (lstrcmpW(cls, L"WorkerW") == 0 && FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr));
     }
-    inline bool Busy(const Note &n) { return n.dragging || n.rotating || n.resizing || n.editing; }
+    inline bool Busy(const Note &n) { return n.dragging || n.rotating || n.resizing || n.editing || n.bendingClock != 0; }
     void Apply()
     {
         queued = false;
@@ -96,11 +133,11 @@ namespace DesktopLayers
             anchor = nullptr;
         for (auto *n : desktop)
         {
-            if (!IsWindow(n->hwnd))
+            if (!IsWindow(n->hwnd) || !IsWindow(n->shadow))
                 continue;
             if (!PlaceLayerPair(*n, anchor))
                 continue;
-            anchor = n->hwnd;
+            anchor = n->shadowReady ? n->shadow : n->hwnd;
         }
         applying = false;
     }
@@ -300,21 +337,38 @@ namespace WindowAttachments
     // Inactive hosts continue using the normal, host-relative z-order.
     inline bool PlaceActivePair(Note &n, HWND anchor)
     {
-        if (!IsWindow(n.hwnd))
+        if (!IsWindow(n.hwnd) || !IsWindow(n.shadow))
             return false;
         constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        if (!(GetWindowLongPtrW(n.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
-            if (!SetWindowPos(n.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags))
+        auto top = [](HWND h)
+        { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+        if (anchor && (!IsWindow(anchor) || !top(anchor)))
+            anchor = nullptr;
+        // Suppress intermediate shadow synchronization while changing bands.
+        struct Guard
+        {
+            Guard() { g_layerPairUpdate = true; }
+            ~Guard() { g_layerPairUpdate = false; }
+        };
+        {
+            Guard guard;
+            if (n.shadowReady && !top(n.shadow) && !SetWindowPos(n.shadow, HWND_TOPMOST, 0, 0, 0, 0, flags))
                 return false;
-        if (anchor && IsWindow(anchor) &&
-            (GetWindowLongPtrW(anchor, GWL_EXSTYLE) & WS_EX_TOPMOST))
-            return SetWindowPos(n.hwnd, anchor, 0, 0, 0, 0, flags) != FALSE;
+            if (!top(n.hwnd) && !SetWindowPos(n.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags))
+                return false;
+            if (anchor && GetWindow(anchor, GW_HWNDNEXT) != n.hwnd)
+            {
+                if (!SetWindowPos(n.hwnd, anchor, 0, 0, 0, 0, flags))
+                    return false;
+            }
+        }
+        SyncShadow(n);
         return true;
     }
     inline bool InGroup(HWND h, HWND target)
     {
         for (const auto &n : g_notes)
-            if (n->targetWindow == target && h == n->hwnd)
+            if (n->targetWindow == target && (h == n->hwnd || h == n->shadow))
                 return true;
         return false;
     }
@@ -384,7 +438,7 @@ namespace WindowAttachments
                     continue;
                 changed = true;
             }
-            if (!n.hwnd)
+            if (!n.hwnd || !n.shadow)
                 continue;
             if (!IsWindowVisible(n.hwnd))
             {
@@ -438,7 +492,7 @@ namespace WindowAttachments
                 {
                     if (!PlaceActivePair(*n, previous))
                         continue;
-                    previous = n->hwnd;
+                    previous = n->shadowReady ? n->shadow : n->hwnd;
                 }
             }
             else
@@ -446,7 +500,7 @@ namespace WindowAttachments
                 {
                     if (!PlaceLayerPair(*n, anchor))
                         continue;
-                    anchor = n->hwnd;
+                    anchor = n->shadowReady ? n->shadow : n->hwnd;
                 }
         }
         applying = false;

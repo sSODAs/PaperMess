@@ -1,4 +1,5 @@
-﻿#include "app/AppContext.h"
+#include <future>
+#include "app/AppContext.h"
 #include <map>
 #include "ui/ModernPanel.h"
 #include "workspace/PaperPersistence.h"
@@ -186,7 +187,63 @@ namespace Sidebar
     }
     inline void Refresh();
     inline void UpdateSidebarAcrylic(bool force = false);
-
+    constexpr UINT_PTR CONTRAST_TIMER = 0x504E;
+    inline DWORD collapsedGrip = 0xFFFFFF;
+    inline std::future<double> contrastSample;
+    inline bool ContrastBusy()
+    {
+        if (GetCapture() || incoming || pulling || sliding || expanded) return true;
+        for (const auto &n : g_notes)
+            if (n->dragging || n->rotating || n->resizing || n->bendingClock) return true;
+        return false;
+    }
+    inline double SampleGripContrast(RECT r)
+    {
+        HDC dc = GetDC(nullptr);
+        if (!dc) return -1;
+        HDC mem = CreateCompatibleDC(dc);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -97;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        double result = -1;
+        if (mem && bm && bits) {
+            auto old = SelectObject(mem, bm);
+            if (old && old != HGDI_ERROR) {
+                if (BitBlt(mem,0,0,16,97,dc,r.left-19,(r.top+r.bottom)/2-48,SRCCOPY)) {
+                    GdiFlush();
+                    auto pixels = static_cast<const unsigned char*>(bits);
+                    double sum = 0;
+                    for (int i=0;i<16*97;++i) sum += .2126*pixels[i*4+2]+.7152*pixels[i*4+1]+.0722*pixels[i*4];
+                    result = sum/(16*97);
+                }
+                SelectObject(mem,old);
+            }
+        }
+        if (bm) DeleteObject(bm);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr,dc);
+        return result;
+    }
+    inline void RefreshGripContrast()
+    {
+        if (!hwnd || ContrastBusy()) return;
+        if (contrastSample.valid()) {
+            if (contrastSample.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            const double light = contrastSample.get();
+            if (light >= 0) {
+                const DWORD next = light > 150 ? 0x252525 : light < 110 ? 0xFFFFFF : collapsedGrip;
+                if (next != collapsedGrip) { collapsedGrip = next; Repaint(); }
+            }
+        }
+        RECT r{};
+        if (GetWindowRect(hwnd,&r)) {
+            try { contrastSample = std::async(std::launch::async, SampleGripContrast, r); }
+            catch (...) {} // Contrast is optional; retain last known color.
+        }
+    }
     // The old title stays in NoteData until a valid non-empty name is committed.
     void FinishNoteName(bool commit)
     {
@@ -438,6 +495,9 @@ namespace Sidebar
         if (!IsWindow(hwnd) || !IsWindow(n.hwnd) ||
             !(GetWindowLongPtrW(n.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
             return false;
+        if (n.shadowReady && IsWindow(n.shadow) &&
+            GetWindow(n.hwnd, GW_HWNDNEXT) != n.shadow)
+            return false;
         for (HWND h = GetWindow(hwnd, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
             if (h == n.hwnd)
                 return true;
@@ -469,10 +529,21 @@ namespace Sidebar
             return;
 
         if (showBody)
+        {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ~WS_EX_LAYERED);
             AcrylicSurface::Apply(hwnd);
+        }
         else
+        {
             AcrylicSurface::Clear(hwnd);
-
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
+            SetLayeredWindowAttributes(hwnd, RGB(255,0,255), 255, LWA_COLORKEY);
+        }
+        const DWORD nc = showBody ? 0 : 1;
+        DwmSetWindowAttribute(hwnd, 2, &nc, sizeof(nc));
+        SetWindowPos(hwnd, nullptr, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        if (showBody) KillTimer(hwnd, CONTRAST_TIMER);
+        else SetTimer(hwnd, CONTRAST_TIMER, 500, nullptr);
         previousWindow = hwnd;
         previousBody = showBody;
     }
@@ -568,7 +639,6 @@ namespace Sidebar
     inline void Draw(Graphics &g, int w, int h, bool glass = false)
     {
         ModernPanel::GlassStyleScope style(glass);
-        using ModernPanel::Border;
         using ModernPanel::C;
         using ModernPanel::Label;
         using ModernPanel::Muted;
@@ -577,7 +647,7 @@ namespace Sidebar
         using ModernPanel::White;
         hits.clear();
 
-        g.Clear(Color(0, 0, 0, 0));
+        g.Clear(!expanded && !pulling && !sliding ? Color(255,255,0,255) : Color(0,0,0,0));
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
@@ -587,14 +657,14 @@ namespace Sidebar
         const float gripY = (h - gripH) * 0.5f;
 
         Round(g, gripX, gripY, gripW, gripH, gripW * 0.5f,
-              hover == 1 || pulling ? 0x7A7A7A : 0x9A9A9A);
+              (expanded || pulling || sliding) ? (hover == 1 || pulling ? 0x444444 : Text) : collapsedGrip);
 
         if (!expanded && !pulling && !sliding)
             return;
 
         g.TranslateTransform(float(BODY_SHIFT), 0.f);
         Round(g, 17, .5f, 356 - 18.f, h - 1.f, 11, glass ? AcrylicSurface::NoFill : White,
-              incoming && dropFolder >= 0 ? 0xBBD0B4 : Border);
+              incoming && dropFolder >= 0 ? 0xBBD0B4 : 0);
         Label(g, L"PaperMess", 32, 16, 235, 30, 21, Text, false, true);
         Label(g, L"Workspace", 32, 46, 232, 20, 12, Muted);
         Button(g, A_NEW, L"+ Note", 265, 22, 76, 31, true);
@@ -632,8 +702,7 @@ namespace Sidebar
             float track = float(cap * 36 - 4), thumb = std::max(12.f, track * cap / float(g_folders.size() - 1));
             Round(g, 345, float(FolderTop()) + (track - thumb) * (folderScroll - 1) / float(std::max(1, MaxFolderScroll() - 1)), 4, thumb, 2, 0xBBBBBB);
         }
-        Pen sep(C(0xEEEEEE), 1.f);
-        g.DrawLine(&sep, 32, end + 8, 341, end + 8);
+
         Label(g, L"Notes  " + std::to_wstring(shownRows.size()), 32, end + 15, 260, 23, 12, Muted);
 
         const int listTop = end + 42, listBottom = h - 14;
@@ -1453,6 +1522,7 @@ namespace Sidebar
                 ReleaseCapture();
             return 0;
         case WM_TIMER:
+            if (w == CONTRAST_TIMER) { RefreshGripContrast(); return 0; }
             if (w == SLIDE_TIMER && sliding)
             {
                 const double t = std::clamp(double(GetTickCount64() - slideStart) / double(SLIDE_MS), 0., 1.);
@@ -1877,7 +1947,7 @@ namespace Sidebar
                                             result |= 2048;
                                         Extract(n, motion);
                                         RECT paperRect{};
-                                        const bool extracted = n.hwnd && n.wantsView && n.dragging &&
+                                        const bool extracted = n.hwnd && n.shadow && n.wantsView && n.dragging &&
                                                                GetCapture() == n.hwnd && incoming == &n && DragPairAboveDrawer(n) &&
                                                                GetWindowRect(n.hwnd, &paperRect) &&
                                                                std::abs((paperRect.left + paperRect.right) / 2 - motion.x) <= 1 &&

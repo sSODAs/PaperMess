@@ -1,4 +1,4 @@
-﻿#include "app/AppContext.h"
+#include "app/AppContext.h"
 #include "render/NoteRenderer.h"
 #include "diagnostics/PaperBenchmark.h"
 #include "interaction/SchedulerQueue.h"
@@ -136,7 +136,8 @@ namespace
             if (!PaperPeel::NeedsTick(n.peel, n.bending))
             {
                 n.bendingClock = 0;
-                if (n.previewFrame && !pending.Push(&n))
+                RequestDesktopLayout();
+                if (!pending.Push(&n))
                     ++coalesced;
                 continue;
             }
@@ -155,7 +156,8 @@ namespace
             if (!PaperPeel::NeedsTick(n.peel, n.bending))
             {
                 n.bendingClock = 0;
-                if (n.previewFrame && !pending.Push(&n))
+                RequestDesktopLayout();
+                if (!pending.Push(&n))
                     ++coalesced;
             }
         }

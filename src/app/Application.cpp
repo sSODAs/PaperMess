@@ -163,6 +163,10 @@ int PaperMessRun(
             return RunSchedulerLifecycleStressTest();
         if (mode == L"--startup-restore-test")
             return RunStartupRestoreTest();
+        if (mode == L"--crash-test-writer")
+            return RunCrashRecoveryTest(true);
+        if (mode == L"--crash-test-verify")
+            return RunCrashRecoveryTest(false);
         if (mode == L"--benchmark" || mode == L"--benchmark-cache" || mode == L"--benchmark-scheduler")
             return RunPerformanceBaseline(true, L"outputs/performance_scheduler.csv");
         if (mode == L"--benchmark-uncached")

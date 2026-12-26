@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // Shared model and cross-module contracts. No implementation include-order dependency.
 #include <windows.h>
 #include <dwmapi.h>
@@ -135,6 +135,7 @@ struct NoteView
     bool movedForAttachment = false;
     bool rotating = false;
     bool resizing = false;
+    bool resizeTimerActive = false;
     PaperInteraction::Grip resizeGrip = PaperInteraction::Grip::Outside;
     double dragPull = 0.0;
     PaperInteraction::Motion dragMotion;

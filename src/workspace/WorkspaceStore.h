@@ -10,3 +10,4 @@ namespace WorkspaceStore
     void Start(bool createDefault = true);
 }
 int RunStartupRestoreTest();
+int RunCrashRecoveryTest(bool writer);

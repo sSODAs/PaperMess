@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <chrono>
 #include <algorithm>
+#include <cstdlib>
 
 namespace PaperTiming
 {
@@ -101,7 +102,12 @@ namespace PaperTiming
             deadline_ +=
                 std::chrono::milliseconds(interval_);
 
-            if (deadline_ <= now)
+            if (deadline_ <= now && _wgetenv(L"PAPERMESS_PHASE_PACING"))
+            {
+                const auto period = std::chrono::milliseconds((std::max)(1u, interval_));
+                deadline_ += period * ((now - deadline_) / period + 1);
+            }
+            else if (deadline_ <= now)
                 deadline_ = now +
                             std::chrono::milliseconds(interval_);
 

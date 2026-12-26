@@ -1,4 +1,4 @@
-﻿#include "render/SharedGpuRenderer.h"
+#include "render/SharedGpuRenderer.h"
 #include "render/PaperMesh.h"
 #include <d3d11.h>
 #include <dcomp.h>
@@ -101,14 +101,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         };
         struct CompositionLayer
         {
+            ComPtr<IDCompositionTarget> target;
             ComPtr<IDCompositionVisual> visual;
             ComPtr<IDCompositionSurface> surface;
             int size = 0;
+            int activeSize = 0;
         };
         struct PinPresentation
         {
-            ComPtr<IDCompositionTarget> target;
-            ComPtr<IDCompositionVisual> root;
             CompositionLayer paper, shadow;
         };
         Stats counters;
@@ -132,6 +132,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             swprintf(stamp, 32, L"%04d-%02d-%02d %02d:%02d:%02d ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
             out << stamp << line << L"\n";
         }
+        bool HrFailed(HRESULT hr, const wchar_t* stage) { if (FAILED(hr)) { Log(std::wstring(stage) + L" HRESULT=" + std::to_wstring(static_cast<unsigned long>(hr))); return true; } return false; }
         // A frame approaching the 2 s TDR limit is the signature of an imminent driver reset.
         struct SlowFrameWatch
         {
@@ -183,49 +184,122 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 return ok;
             }
 
-            static bool PreparePaper(Note &note, bool)
+            static bool PrepareShadow(Note &note, bool useComposition)
             {
-                // Existing paper HWND is already a layered popup. DComp targets
-                // work with that HWND; NOREDIRECTIONBITMAP must not be toggled
-                // after target creation, and UpdateLayeredWindow is restored
-                // by ReleasePin when switching to the CPU backend.
-                return IsWindow(note.hwnd) != FALSE;
+                if (!IsWindow(note.hwnd) || !IsWindow(note.shadow))
+                    return false;
+
+                const DWORD oldStyle = static_cast<DWORD>(
+                    GetWindowLongPtrW(note.shadow, GWL_EXSTYLE));
+
+                const bool currentComposition =
+                    (oldStyle & WS_EX_NOREDIRECTIONBITMAP) != 0;
+
+                // ไม่ต้องสร้าง HWND ใหม่ถ้าใช้ backend เดิม
+                if (currentComposition == useComposition)
+                    return true;
+
+                RECT bounds{};
+
+                if (!GetWindowRect(note.hwnd, &bounds))
+                    return false;
+
+                DWORD style =
+                    (oldStyle & ~WS_EX_NOREDIRECTIONBITMAP) |
+                    WS_EX_LAYERED |
+                    WS_EX_TRANSPARENT |
+                    WS_EX_NOACTIVATE |
+                    WS_EX_TOOLWINDOW;
+
+                if (useComposition)
+                    style |= WS_EX_NOREDIRECTIONBITMAP;
+
+                // ใช้คลาส Note เดิมที่ไม่มีพื้นหลังของ STATIC Control
+                HWND replacement = CreateWindowExW(
+                    style,
+                    NOTE_CLASS,
+                    L"",
+                    WS_POPUP,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    nullptr,
+                    nullptr,
+                    g_instance,
+                    nullptr);
+
+                if (!replacement)
+                    return false;
+
+                HWND previous = note.shadow;
+
+                if (!DestroyWindow(previous))
+                {
+                    DestroyWindow(replacement);
+                    return false;
+                }
+
+                note.shadow = replacement;
+                note.shadowReady = false;
+                note.shadowStamp.reset();
+
+                return true;
             }
 
-            bool EnsurePin(PinPresentation &pin, HWND hwnd, int n)
+            bool EnsureLayer(CompositionLayer &layer, HWND hwnd, int n)
             {
-                if (!pin.target)
+                if (!layer.target)
                 {
-                    if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
+                    // Retain layered style for the whole-window click-through shortcut
+                    // and shadow companion. The paper region supplies geometry hit testing.
+                    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) && !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
                         return false;
-                    if (FAILED(composition->CreateTargetForHwnd(hwnd, TRUE, &pin.target)) ||
-                        FAILED(composition->CreateVisual(&pin.root)) ||
-                        FAILED(composition->CreateVisual(&pin.shadow.visual)) ||
-                        FAILED(composition->CreateVisual(&pin.paper.visual)) ||
-                        FAILED(pin.root->AddVisual(pin.shadow.visual.Get(), FALSE, nullptr)) ||
-                        FAILED(pin.root->AddVisual(pin.paper.visual.Get(), TRUE, pin.shadow.visual.Get())) ||
-                        FAILED(pin.target->SetRoot(pin.root.Get())))
+                    if (HrFailed(composition->CreateTargetForHwnd(hwnd, TRUE, &layer.target), L"CreateTargetForHwnd") ||
+                        HrFailed(composition->CreateVisual(&layer.visual), L"CreateVisual") ||
+                        HrFailed(layer.target->SetRoot(layer.visual.Get()), L"SetRoot"))
                         return false;
                 }
-                for (CompositionLayer *layer : {&pin.shadow, &pin.paper})
+                // Reserve modest headroom during interactive growth. Clip the
+                // visual to the active canvas so old pixels cannot leak.
+                if (!layer.surface || layer.size < n || layer.size - n >= 256)
                 {
-                    if (layer->size == n && layer->surface)
-                        continue;
+                    const int reserve = ((n + 63) / 64) * 64;
                     ComPtr<IDCompositionSurface> surface;
-                    if (FAILED(composition->CreateSurface(n, n, Format,
-                          DXGI_ALPHA_MODE_PREMULTIPLIED, &surface)) ||
-                        FAILED(layer->visual->SetContent(surface.Get())))
+                    if (HrFailed(composition->CreateSurface(reserve, reserve, Format, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface), L"CreateSurface") ||
+                        HrFailed(layer.visual->SetContent(surface.Get()), L"SetContent"))
                         return false;
-                    layer->surface = std::move(surface);
-                    layer->size = n;
+                    layer.surface = std::move(surface);
+                    layer.size = reserve;
+                    // A new DComp surface requires a complete first update.
+                    POINT offset{};
+                    ComPtr<IDXGISurface> initial;
+                    if (HrFailed(layer.surface->BeginDraw(nullptr, IID_PPV_ARGS(&initial), &offset), L"BeginDraw"))
+                        return false;
+                    ComPtr<ID3D11Texture2D> tex;
+                    HRESULT hr = initial.As(&tex);
+                    if (SUCCEEDED(hr))
+                    {
+                        // DComp may return an atlas: initialize only our update rectangle.
+                        const std::vector<uint32_t> zero(size_t(reserve) * reserve, 0);
+                        const D3D11_BOX box{UINT(offset.x), UINT(offset.y), 0,
+                            UINT(offset.x + reserve), UINT(offset.y + reserve), 1};
+                        ctx->UpdateSubresource(tex.Get(), 0, &box, zero.data(), UINT(reserve * 4), 0);
+                    }
+                    const HRESULT end = layer.surface->EndDraw();
+                    if (HrFailed(hr, L"initial texture query") || HrFailed(end, L"initial EndDraw")) return false;
                 }
+                const D2D_RECT_F clip{0, 0, float(n), float(n)};
+                if (FAILED(layer.visual->SetClip(clip))) return false;
+                layer.activeSize = n;
                 return true;
             }
             bool CopyToLayer(CompositionLayer &layer, int n)
             {
                 POINT offset{};
                 ComPtr<IDXGISurface> surface;
-                if (FAILED(layer.surface->BeginDraw(nullptr, IID_PPV_ARGS(&surface), &offset)))
+                const RECT update{0, 0, n, n};
+                if (HrFailed(layer.surface->BeginDraw(&update, IID_PPV_ARGS(&surface), &offset), L"BeginDraw"))
                     return false;
                 ComPtr<ID3D11Texture2D> texture;
                 HRESULT hr = surface.As(&texture);
@@ -235,7 +309,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     ctx->CopySubresourceRegion(texture.Get(), 0, UINT(offset.x), UINT(offset.y), 0, output.tex.Get(), 0, &box);
                 }
                 const HRESULT end = layer.surface->EndDraw();
-                return SUCCEEDED(hr) && SUCCEEDED(end);
+                return !HrFailed(hr, L"copy texture query") && !HrFailed(end, L"copy EndDraw");
             }
             static void RestoreLayered(HWND hwnd)
             {
@@ -245,7 +319,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 // SetLayeredWindowAttributes disables UpdateLayeredWindow until
                 // the layered bit is reset.
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style & ~WS_EX_NOREDIRECTIONBITMAP) | WS_EX_LAYERED);
                 SetWindowRgn(hwnd, nullptr, FALSE);
             }
 
@@ -253,78 +327,73 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             {
                 if (layer.visual)
                     layer.visual->SetContent(nullptr);
+
+                if (layer.target)
+                    layer.target->SetRoot(nullptr);
+
                 layer.surface.Reset();
                 layer.visual.Reset();
+                layer.target.Reset();
+
                 layer.size = 0;
             }
 
             void ReleasePin(const Note *note, bool restore)
             {
                 auto it = pins.find(note);
+
                 if (it == pins.end())
                     return;
-                auto &pin = it->second;
-                if (pin.target)
-                    pin.target->SetRoot(nullptr);
-                if (pin.root)
-                    pin.root->RemoveAllVisuals();
-                ReleaseLayer(pin.paper);
-                ReleaseLayer(pin.shadow);
-                pin.root.Reset();
-                pin.target.Reset();
+
+                ReleaseLayer(it->second.paper);
+                ReleaseLayer(it->second.shadow);
+
                 pins.erase(it);
+
                 if (composition)
                     composition->Commit();
+
                 if (restore)
+                {
                     RestoreLayered(note->hwnd);
+                    RestoreLayered(note->shadow);
+                }
             }
 
             static bool ShapeInput(Note &note, int n)
             {
-                // WindowFromPoint consults the *native* window region, not only
-                // WM_NCHITTEST. Include both the paper silhouette and the soft
-                // shadow footprint, while excluding empty canvas corners.
-                const auto mesh = PaperMesh::Build(note.width, note.height,
-                                                    MARGIN, note.bending, note.angle, n);
-                constexpr int edge = PaperMesh::ROWS + 1;
-                std::vector<POINT> paper, shadow;
-                paper.reserve(edge * 2);
-                shadow.reserve(edge * 2);
-                const double center = (n - 1) * .5;
-                // CPU/GPU shadow filters have a finite soft border.
-                constexpr double padding = 18.0;
-                for (int j = 0; j < edge * 2; ++j)
+                // The old layered pixel-alpha hit test is not available for
+                // composition content. Union the mesh strips into a native region.
+                const auto mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                std::vector<POINT> points;
+                std::vector<int> counts;
+                for (int j = 0; j < PaperMesh::ROWS; ++j)
                 {
-                    const int row = j < edge ? j : (edge * 2 - 1 - j);
-                    const int column = j < edge ? 0 : PaperMesh::COLS;
-                    const auto &v = mesh.vertices[row * (PaperMesh::COLS + 1) + column];
-                    paper.push_back({LONG(std::lround(v.screen.x)), LONG(std::lround(v.screen.y))});
-                    const double dx = v.shadow.x - center;
-                    const double dy = v.shadow.y - center;
-                    const double length = std::hypot(dx, dy);
-                    const double scale = length > 1.0 ? padding / length : 0.0;
-                    shadow.push_back({LONG(std::lround(v.shadow.x + dx * scale)),
-                                      LONG(std::lround(v.shadow.y + dy * scale))});
+                    const int a = j * (PaperMesh::COLS + 1), b = a + PaperMesh::COLS;
+                    const int c = b + PaperMesh::COLS + 1, d = a + PaperMesh::COLS + 1;
+                    for (int i : {a, b, c, d})
+                    {
+                        const auto p = mesh.vertices[i].screen;
+                        points.push_back({LONG(std::lround(p.x + .5)), LONG(std::lround(p.y + .5))});
+                    }
+                    counts.push_back(4);
                 }
-                HRGN paperRegion = CreatePolygonRgn(paper.data(), int(paper.size()), WINDING);
-                HRGN shadowRegion = CreatePolygonRgn(shadow.data(), int(shadow.size()), WINDING);
-                if (!paperRegion || !shadowRegion)
-                {
-                    if (paperRegion) DeleteObject(paperRegion);
-                    if (shadowRegion) DeleteObject(shadowRegion);
+                HRGN region = CreatePolyPolygonRgn(points.data(), counts.data(), int(counts.size()), WINDING);
+                if (!region)
                     return false;
-                }
-                const int combined = CombineRgn(paperRegion, paperRegion, shadowRegion, RGN_OR);
-                DeleteObject(shadowRegion);
-                if (combined == ERROR)
+                // Keep the native opaque backing inside the rendered paper edge.
+                HRGN inner = CreateRectRgn(0, 0, 0, 0);
+                if (!inner) { DeleteObject(region); return false; }
+                for (const POINT delta : {POINT{1,0}, POINT{-1,0}, POINT{0,1}, POINT{0,-1}})
                 {
-                    DeleteObject(paperRegion);
-                    return false;
+                    CombineRgn(inner, region, nullptr, RGN_COPY);
+                    OffsetRgn(inner, delta.x, delta.y);
+                    CombineRgn(region, region, inner, RGN_AND);
                 }
-                // On success Windows owns the HRGN.
-                if (!SetWindowRgn(note.hwnd, paperRegion, TRUE))
+                DeleteObject(inner);
+                if (!SetWindowRgn(note.hwnd, region, FALSE))
                 {
-                    DeleteObject(paperRegion);
+                    DeleteObject(region);
                     return false;
                 }
                 return true;
@@ -817,7 +886,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
 
     bool PrepareCpuShadow(Note &note)
     {
-        return Renderer::PreparePaper(note, false);
+        return Renderer::PrepareShadow(note, false);
     }
 
     bool Present(Note &note, HDC screen, const uint32_t *pixels, int n, POINT *destination,
@@ -834,13 +903,37 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             return false;
         }
 
-        if (!Renderer::PreparePaper(note, true))
+        // Native composition requires a fresh HWND after layered CPU fallback.
+        if (!_wgetenv(L"PAPERMESS_LEGACY_BACKEND") && !renderer.pins.count(&note) &&
+            (!(GetWindowLongPtrW(note.hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) || (GetWindowLongPtrW(note.hwnd, GWL_EXSTYLE) & WS_EX_LAYERED)))
+        {
+            HWND old = note.hwnd;
+            if (GetCapture() == old || note.editing) return false;
+            RECT r{};
+            wchar_t cls[256]{};
+            if (!GetWindowRect(old, &r) || !GetClassNameW(old, cls, 256)) return false;
+            const auto ex = GetWindowLongPtrW(old, GWL_EXSTYLE);
+            const bool visible = IsWindowVisible(old);
+            HWND fresh = CreateWindowExW(DWORD((ex & ~WS_EX_LAYERED) | WS_EX_NOREDIRECTIONBITMAP),
+                cls, L"PaperMess Note", WS_POPUP, r.left, r.top, r.right-r.left, r.bottom-r.top,
+                nullptr, nullptr, GetModuleHandleW(nullptr), &note);
+            if (!fresh) return false;
+            SetWindowLongPtrW(old, GWLP_USERDATA, 0);
+            note.hwnd = fresh;
+            DragAcceptFiles(fresh, TRUE);
+            SetWindowPos(fresh, old, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+            DestroyWindow(old);
+            if (visible) ShowWindow(fresh, SW_SHOWNOACTIVATE);
+            note.shadowReady = false;
+            reuseShadow = false;
+        }
+        if (!Renderer::PrepareShadow(note, true))
             return false;
 
         SlowFrameWatch watch(n);
         auto &pin = renderer.pins[&note];
 
-        const bool geometryChanged = !reuseShadow || pin.paper.size != n || pin.shadow.size != n;
+        const bool geometryChanged = !reuseShadow || pin.paper.activeSize != n || pin.shadow.activeSize != n;
         reuseShadow = !geometryChanged;
         auto fail = [&]()
         {
@@ -851,25 +944,42 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             Log(L"composition pin failed; CPU fallback until pin reattached");
             return false;
         };
-        if (!renderer.EnsurePin(pin, note.hwnd, n))
+        if (!renderer.EnsureLayer(pin.paper, note.hwnd, n) ||
+            !renderer.EnsureLayer(pin.shadow, note.shadow, n))
             return fail();
         if (!renderer.Frame(note, pixels, n, cacheable, textureHit, reuseShadow, [&](bool shadow)
                             { return renderer.CopyToLayer(shadow ? pin.shadow : pin.paper, n); }))
             return fail();
+        // Publish the new paper and shadow content before exposing the new
+        // native input region. Commit is asynchronous; on geometry changes
+        // wait for the compositor to process it before changing the HWND mask.
+        if (HrFailed(renderer.composition->Commit(), L"Commit"))
+            return fail();
+        if ((!_wgetenv(L"PAPERMESS_ASYNC_COMMIT") || geometryChanged) && HrFailed(renderer.composition->WaitForCommitCompletion(), L"WaitForCommitCompletion")) return fail();
         RECT bounds{};
         if (!GetWindowRect(note.hwnd, &bounds))
             return fail();
         if (bounds.left != destination->x || bounds.top != destination->y ||
             bounds.right - bounds.left != n || bounds.bottom - bounds.top != n)
         {
-            if (!SetWindowPos(note.hwnd, nullptr, destination->x, destination->y, n, n,
-                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER))
+            // Move both companion windows in one window-manager transaction.
+            const bool previousPairUpdate = g_layerPairUpdate;
+            g_layerPairUpdate = true;
+            constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
+            HDWP batch = BeginDeferWindowPos(2);
+            if (batch) batch = DeferWindowPos(batch, note.hwnd, nullptr,
+                destination->x, destination->y, n, n, flags);
+            if (batch) batch = DeferWindowPos(batch, note.shadow, nullptr,
+                destination->x, destination->y, n, n, flags);
+            const bool moved = batch && EndDeferWindowPos(batch);
+            g_layerPairUpdate = previousPairUpdate;
+            if (!moved) { Log(L"DeferWindowPos failed: " + std::to_wstring(GetLastError())); return fail(); }
+        }
+        if (geometryChanged)
+        {
+            if (!renderer.ShapeInput(note, n))
                 return fail();
         }
-        if (geometryChanged && !renderer.ShapeInput(note, n))
-            return fail();
-        if (FAILED(renderer.composition->Commit()))
-            return fail();
         note.shadowReady = true;
         ++counters.presentations;
         return true;
