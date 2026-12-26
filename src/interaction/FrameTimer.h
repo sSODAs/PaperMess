@@ -99,17 +99,14 @@ namespace PaperTiming
         {
             const auto now = Clock::now();
 
-            deadline_ +=
-                std::chrono::milliseconds(interval_);
-
-            if (deadline_ <= now && _wgetenv(L"PAPERMESS_PHASE_PACING"))
-            {
-                const auto period = std::chrono::milliseconds((std::max)(1u, interval_));
+            // "16 ms" means one 60 Hz frame. A true 16 ms period runs at 62.5 Hz and
+            // periodically lands two updates in one display refresh.
+            const std::chrono::microseconds period(
+                interval_ == 16 ? 16667 : (std::max)(1u, interval_) * 1000);
+            deadline_ += period;
+            // After a late frame, skip to the next slot instead of drifting.
+            if (deadline_ <= now)
                 deadline_ += period * ((now - deadline_) / period + 1);
-            }
-            else if (deadline_ <= now)
-                deadline_ = now +
-                            std::chrono::milliseconds(interval_);
 
             const auto ns =
                 std::chrono::duration_cast<

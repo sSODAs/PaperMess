@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <execution>
+#include <numeric>
+#include <vector>
 #include "render/NoteRenderer.h"
 #include "image/ImageTexture.h"
 #include "render/SharedGpuRenderer.h"
@@ -146,9 +150,12 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
     }
     auto *pixels = static_cast<uint32_t *>(bits);
     const PaperColor &paper = PALETTE[note.colorIndex];
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x)
-            pixels[y * width + x] = PaperMaterial::SurfacePixel(paper.body, x, y, width, height, MARGIN);
+    // The per-pixel surface shading (sin, noise, rounding) is pure, so rows can be
+    // shaded on all cores. This ran single-threaded for every resize step.
+    std::vector<int> rows(static_cast<size_t>(height), 0);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::for_each(std::execution::par, rows.begin(), rows.end(), [&](int y)
+                  { PaperMaterial::SurfaceRow(paper.body, pixels + size_t(y) * width, y, width, height, MARGIN); });
     if (!note.imageFile.empty())
         PaperImage::Composite(note, pixels);
     richOK = RichText::Draw(memoryDC, note, pixels);
@@ -173,12 +180,20 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
     GdiFlush();
     if (note.imageEditing)
         PaperImage::DrawEditor(note, pixels);
+    // Clear the margin and force the paper opaque; branch-free inner loop.
     for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x)
-            if (x < MARGIN || y < MARGIN || x >= width - MARGIN || y >= height - MARGIN)
-                pixels[y * width + x] = 0;
-            else
-                pixels[y * width + x] |= 0xFF000000u;
+    {
+        uint32_t *row = pixels + size_t(y) * width;
+        if (y < MARGIN || y >= height - MARGIN)
+        {
+            std::fill(row, row + width, 0u);
+            continue;
+        }
+        std::fill(row, row + MARGIN, 0u);
+        for (int x = MARGIN; x < width - MARGIN; ++x)
+            row[x] |= 0xFF000000u;
+        std::fill(row + width - MARGIN, row + width, 0u);
+    }
     // Release GDI objects even if allocation throws.
     try
     {

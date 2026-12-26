@@ -43,7 +43,7 @@ LRESULT CALLBACK ControllerProc(
             RequestDesktopLayout();
         lastShell = shell;
         WindowAttachments::Apply(); // Low-rate recovery if a WinEvent was missed.
-        if (!SaveWorkspace())
+        if (!AutoSaveWorkspace())
             OutputDebugStringW(L"PaperMess: auto-save failed.\n");
         RefreshSidebar();
         return 0;
@@ -169,6 +169,8 @@ int PaperMessRun(
             return RunCrashRecoveryTest(false);
         if (mode == L"--benchmark" || mode == L"--benchmark-cache" || mode == L"--benchmark-scheduler")
             return RunPerformanceBaseline(true, L"outputs/performance_scheduler.csv");
+        if (mode == L"--benchmark-interaction")
+            return RunInteractionBenchmark();
         if (mode == L"--benchmark-uncached")
             return RunPerformanceBaseline(false, L"outputs/performance_scheduler_uncached.csv");
         if (mode == L"--render-cache-test")

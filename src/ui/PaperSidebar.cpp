@@ -14,7 +14,6 @@ namespace Sidebar
     constexpr int HANDLE_GRIP_H = 112; // Side Tab Grip Height
     constexpr int HANDLE_PAD = 5;      // Side Tab Grip Padding
     constexpr int BODY_SHIFT = HANDLE - 18, WIDTH = 356 + BODY_SHIFT;
-    constexpr UINT_PTR SLIDE_TIMER = 0x504D;
     constexpr ULONGLONG SLIDE_MS = 160;
     inline bool expanded = false, pulling = false, startedOpen = false, autoOpened = false, dropRaised = false;
     inline bool sliding = false, handleMoved = false;
@@ -625,16 +624,40 @@ namespace Sidebar
     {
         expanded = open;
         slideFrom = reveal;
-        slideStart = GetTickCount64();
+        slideStart = NowMicros();
         sliding = true;
         if (open)
             Refresh();
-        if (!SetTimer(hwnd, SLIDE_TIMER, 15, nullptr))
+        if (!StartFramePacing())
         {
             sliding = false;
             reveal = open ? WIDTH : HANDLE;
         }
         Layout();
+    }
+    // One frame of the open/close animation, driven by the shared frame clock. A
+    // SetTimer(15) here fired anywhere between 0 and 31 ms apart.
+    inline void SlideStep()
+    {
+        if (!hwnd)
+        {
+            sliding = false;
+            return;
+        }
+        const double t = std::clamp(double(NowMicros() - slideStart) / (double(SLIDE_MS) * 1000.), 0., 1.);
+        const double eased = t * t * (3. - 2. * t);
+        const int target = expanded ? WIDTH : HANDLE;
+        reveal = int(std::lround(slideFrom + (target - slideFrom) * eased));
+        if (t >= 1.)
+        {
+            sliding = false;
+            reveal = target;
+        }
+        Layout();
+        if (incoming && expanded)
+            UpdateDropHover(dragCursor);
+        // WM_PAINT is low priority and can starve behind mouse input mid-drag.
+        UpdateWindow(hwnd);
     }
     inline void Draw(Graphics &g, int w, int h, bool glass = false)
     {
@@ -1128,7 +1151,6 @@ namespace Sidebar
                 BeginSlide(false);
                 return;
             }
-            KillTimer(hwnd, SLIDE_TIMER);
             sliding = false;
             expanded = false;
             reveal = HANDLE;
@@ -1523,23 +1545,6 @@ namespace Sidebar
             return 0;
         case WM_TIMER:
             if (w == CONTRAST_TIMER) { RefreshGripContrast(); return 0; }
-            if (w == SLIDE_TIMER && sliding)
-            {
-                const double t = std::clamp(double(GetTickCount64() - slideStart) / double(SLIDE_MS), 0., 1.);
-                const double eased = t * t * (3. - 2. * t);
-                const int target = expanded ? WIDTH : HANDLE;
-                reveal = int(std::lround(slideFrom + (target - slideFrom) * eased));
-                if (t >= 1.)
-                {
-                    KillTimer(h, SLIDE_TIMER);
-                    sliding = false;
-                    reveal = target;
-                }
-                Layout();
-                if (incoming && expanded)
-                    UpdateDropHover(dragCursor);
-                return 0;
-            }
             break;
         case WM_MOUSEWHEEL:
             if (expanded && !sliding)
@@ -1570,7 +1575,6 @@ namespace Sidebar
             break;
         case WM_CLOSE:
             FinishNoteName(true);
-            KillTimer(h, SLIDE_TIMER);
             sliding = false;
             expanded = false;
             pulling = false;
@@ -1584,7 +1588,6 @@ namespace Sidebar
             return 0;
         case WM_DESTROY:
             AcrylicSurface::Clear(h);
-            KillTimer(h, SLIDE_TIMER);
             sliding = false;
             if (renameFont)
             {
@@ -2066,6 +2069,8 @@ bool SidebarBlocksWindowDrop(POINT p)
 }
 void SidebarDragMove(Note &n, POINT p) { Sidebar::DragMove(n, p); }
 bool SidebarDropCandidate(Note &n) { return Sidebar::DropCandidate(n); }
+bool SidebarSliding() { return Sidebar::sliding; }
+void SidebarSlideStep() { Sidebar::SlideStep(); }
 void SidebarStoreDrop(Note &n) { Sidebar::StoreDrop(n); }
 void SidebarCancelDrag(Note &n)
 {

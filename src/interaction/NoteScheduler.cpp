@@ -35,12 +35,22 @@ namespace
         return false;
     }
 
+    bool HasResize()
+    {
+        for (const auto &n : g_notes)
+            if (n->resizing && n->resizeTimerActive)
+                return true;
+        return false;
+    }
+
     void SleepIfIdle()
     {
         if (frameTimer.Running() &&
             !ticking &&
             pending.Empty() &&
-            !HasPhysics())
+            !HasPhysics() &&
+            !HasResize() &&
+            !SidebarSliding())
         {
             frameTimer.Stop();
             lastTick = {};
@@ -119,6 +129,16 @@ namespace
 
         SampleHardware(now);
 
+        // Live resize shares this high-resolution clock. A Win32 SetTimer(16)
+        // rounds up to the ~15.6 ms system tick and often fires every ~31 ms.
+        for (auto &ptr : g_notes)
+            if (ptr->resizing && ptr->resizeTimerActive)
+                ApplyResize(*ptr);
+        if (SidebarSliding())
+            SidebarSlideStep();
+
+        const ULONGLONG physicsNow = NowMicros();
+
         // Physics first. All active notes receive elapsed time independently of the
         // number of raster frames we can afford to present this tick.
         for (auto &ptr : g_notes)
@@ -142,8 +162,8 @@ namespace
                 continue;
             }
             const auto previous = n.bending;
-            const double dt = double(now - n.bendingClock) * .001;
-            n.bendingClock = now ? now : 1;
+            const double dt = double(physicsNow - n.bendingClock) * 1e-6;
+            n.bendingClock = physicsNow;
             {
                 PaperBenchmark::Scope perf(PaperBenchmark::Kind::Physics);
                 PaperPeel::Advance(n.peel, n.bending, dt);
@@ -230,15 +250,27 @@ void StartBendingTimer(Note &n)
         return;
     if (!n.bendingClock)
     {
-        n.bendingClock = GetTickCount64();
-        if (!n.bendingClock)
-            n.bendingClock = 1;
+        n.bendingClock = NowMicros(); // Never zero: it counts from boot.
     }
     if (!Arm())
     {
         Recover(n);
         SleepIfIdle();
     }
+}
+
+bool StartFramePacing() { return Arm(); }
+
+void StartResizePacing(Note &n)
+{
+    // On failure the flag stays false and mouse moves resize directly.
+    n.resizeTimerActive = Arm();
+}
+
+void StopResizePacing(Note &n)
+{
+    n.resizeTimerActive = false;
+    SleepIfIdle();
 }
 
 void QueueAnimationRender(Note &n)
@@ -270,7 +302,10 @@ void ShutdownRenderScheduler()
     pending.Clear();
 
     for (auto &n : g_notes)
+    {
         n->bendingClock = 0;
+        n->resizeTimerActive = false;
+    }
 
     if (tickIntervalCount > 0)
     {

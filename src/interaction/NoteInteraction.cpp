@@ -90,13 +90,13 @@ void ResetDragMotion(Note &note)
 {
     note.dragMotion.Reset();
     note.dragPull = 0.0;
-    note.dragClock = GetTickCount64();
+    note.dragClock = NowMicros();
 }
 
 void ApplyDragFlex(Note &note, double dx, double dy)
 {
-    const ULONGLONG now = GetTickCount64();
-    const double elapsed = note.dragClock ? (now - note.dragClock) * .001 : 1. / 60.;
+    const ULONGLONG now = NowMicros();
+    const double elapsed = note.dragClock ? double(now - note.dragClock) * 1e-6 : 1. / 60.;
     note.dragClock = now;
     const double distance = note.dragMotion.Sample(dx, dy, elapsed);
     PaperBending::Impulse(note.bending, distance);
