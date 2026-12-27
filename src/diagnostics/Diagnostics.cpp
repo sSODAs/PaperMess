@@ -432,7 +432,7 @@ int RunInteractionBenchmark()
     std::ofstream out(std::filesystem::path(L"outputs/interaction_benchmark.csv"), std::ios::trunc);
     if (!out)
         return 2;
-    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations,p50_ms,p99_ms,cpu_machine_pct,working_mib,private_mib,local_mib,nonlocal_mib,uploads,readbacks,failures,presentations\n";
+    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations,p50_ms,p99_ms,cpu_machine_pct,working_mib,private_mib,local_mib,nonlocal_mib,uploads,readbacks,failures,presentations,draw_calls,render_meshes,shadow_rebuilds,composition_commits,blocking_wait_ms\n";
     g_clickThrough = true;
     RECT work{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
@@ -485,7 +485,10 @@ int RunInteractionBenchmark()
             << ',' << (memory.localValid ? std::to_string(memory.localUsage / 1048576.) : "N/A")
             << ',' << (memory.nonLocalValid ? std::to_string(memory.nonLocalUsage / 1048576.) : "N/A")
             << ',' << gpu.uploads - initial.uploads << ',' << gpu.readbacks - initial.readbacks
-            << ',' << gpu.failures - initial.failures << ',' << gpu.presentations - initial.presentations << '\n';
+            << ',' << gpu.failures - initial.failures << ',' << gpu.presentations - initial.presentations
+            << ',' << gpu.draws - initial.draws << ',' << gpu.meshes - initial.meshes
+            << ',' << gpu.shadows - initial.shadows << ',' << gpu.commits - initial.commits
+            << ',' << (gpu.waitMicros - initial.waitMicros) / 1000. << '\n';
         enabled = false;
         return true;
     };

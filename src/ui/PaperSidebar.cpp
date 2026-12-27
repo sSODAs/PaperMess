@@ -186,6 +186,7 @@ namespace Sidebar
     }
     inline void Refresh();
     inline void UpdateSidebarAcrylic(bool force = false);
+    constexpr UINT CONTRAST_READY = WM_APP + 71;
     constexpr UINT_PTR CONTRAST_TIMER = 0x504E;
     inline DWORD collapsedGrip = 0xFFFFFF;
     inline std::future<double> contrastSample;
@@ -242,7 +243,13 @@ namespace Sidebar
         RECT r{};
         if (GetWindowRect(hwnd,&r)) {
             lastContrastSample = GetTickCount64();
-            try { contrastSample = std::async(std::launch::async, SampleGripContrast, r); }
+            try {
+                contrastSample = std::async(std::launch::async, [window = hwnd, r] {
+                    const double light = SampleGripContrast(r);
+                    PostMessageW(window, CONTRAST_READY, 0, 0);
+                    return light;
+                });
+            }
             catch (...) {} // Contrast is optional; retain last known color.
         }
     }
@@ -549,7 +556,7 @@ namespace Sidebar
         DwmSetWindowAttribute(hwnd, 2, &nc, sizeof(nc));
         SetWindowPos(hwnd, nullptr, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
         if (showBody) KillTimer(hwnd, CONTRAST_TIMER);
-        else { SetTimer(hwnd, CONTRAST_TIMER, 25, nullptr); RefreshGripContrast(); }
+        else { SetTimer(hwnd, CONTRAST_TIMER, 50, nullptr); RefreshGripContrast(); }
         previousWindow = hwnd;
         previousBody = showBody;
     }
@@ -1577,6 +1584,10 @@ namespace Sidebar
             if (GetCapture() == h)
                 ReleaseCapture();
             return 0;
+        case CONTRAST_READY:
+            // Fall back to the sampling timer if the future is not ready yet.
+            RefreshGripContrast();
+            return 0;
         case WM_TIMER:
             if (w == CONTRAST_TIMER) { RefreshGripContrast(); return 0; }
             break;
@@ -1696,6 +1707,11 @@ namespace Sidebar
 
     void Stop()
     {
+        if (contrastSample.valid())
+        {
+            contrastSample.wait();
+            contrastSample = {};
+        }
         if (hwnd)
             DestroyWindow(hwnd);
         if (token)

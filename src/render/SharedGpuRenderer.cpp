@@ -47,8 +47,9 @@ float4 ScreenVS(uint id : SV_VertexID) : SV_Position {
 }
 float4 ResolvePS(float4 p : SV_Position) : SV_Target {
     int2 q=int2(p.xy)*2;
-    return (source.Load(int3(q,0))+source.Load(int3(q+int2(1,0),0))+
-            source.Load(int3(q+int2(0,1),0))+source.Load(int3(q+1,0)))*0.25;
+    uint w,h;
+    source.GetDimensions(w,h);
+    return source.SampleLevel(linearBorder,(q+1.0)/float2(w,h),0);
 }
 float2 Local(float2 p) {
     float2 d=p-geom.xx*0.5;
@@ -67,12 +68,15 @@ float4 FlatShadowPS(float4 p : SV_Position) : SV_Target {
     return float4(0,0,0,(1-smoothstep(0,shade.x,dist))*shade.y*(0.75+0.25*depth));
 }
 float4 BlurPS(float4 p : SV_Position) : SV_Target {
-    int2 center=int2(p.xy), step=int2(shade.zw);
-    float a=0;
-    [unroll] for(int i=-5;i<=5;++i) {
-        int2 q=center+i*step;
-        if(all(q>=0)&&all(q<int(geom.x))) a+=source.Load(int3(q,0)).a;
-    }
+    // Cleared padding and the transparent border extend the active mask
+    // with zeros. Five midpoint reads cover ten equal-weight taps.
+    uint w,h;
+    source.GetDimensions(w,h);
+    float2 inv=1.0/float2(w,h);
+    float2 step=shade.zw;
+    float a=source.Load(int3(int2(p.xy+5*step),0)).a;
+    [unroll] for(int i=-5;i<5;i+=2)
+        a+=2*source.SampleLevel(linearBorder,(p.xy+(i+0.5)*step)*inv,0).a;
     return float4(0,0,0,a*(1.0/11.0)*shade.y);
 }
 )HLSL";
@@ -168,6 +172,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             uint64_t clock = 0;
             int capacity = 0;
             Target high, output, maskA, maskB;
+            std::optional<Params> lastParams;
             ComPtr<ID3D11Texture2D> staging;
             ComPtr<IDCompositionDevice> composition;
             std::unordered_map<const Note *, PinPresentation> pins;
@@ -562,6 +567,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 vertices.Reset();
                 indices.Reset();
                 constants.Reset();
+                lastParams.reset();
             }
 
             void TrimUnusedMemory()
@@ -609,21 +615,27 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                        SUCCEEDED(device->CreateRenderTargetView(t.tex.Get(), nullptr, &t.rtv)) &&
                        SUCCEEDED(device->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv));
             }
-            bool Ensure(int n)
+            bool Ensure(int n, bool curved)
             {
-                if (n <= capacity)
+                if (n <= capacity && (!curved || high.tex))
                     return true;
                 // Grow with headroom. Resizing a note enlarges the canvas by a few
                 // pixels per frame; allocating exactly n recreated four render
                 // targets (one of them 2n x 2n) on every frame, causing multi-
                 // hundred-millisecond stalls. Targets are only read with Load()
                 // and explicit viewports, so oversized targets are safe.
-                const int cap = (n + 255) & ~255;
-                ReleaseScratch();
-                if (!MakeTarget(high, cap * 2) || !MakeTarget(output, cap) || !MakeTarget(maskA, cap) || !MakeTarget(maskB, cap))
-                    return false;
-                capacity = cap;
-                return true;
+                if (n > capacity)
+                {
+                    const int cap = (n + 255) & ~255;
+                    ReleaseScratch();
+                    if (!MakeTarget(output, cap))
+                        return false;
+                    capacity = cap;
+                }
+                if (!curved)
+                    return true;
+                return MakeTarget(maskA, capacity) && MakeTarget(maskB, capacity) &&
+                       MakeTarget(high, capacity * 2);
             }
             bool Texture(Note &note, const uint32_t *pixels, bool cacheable, bool hit, CachedTexture &temp, ID3D11ShaderResourceView *&srv)
             {
@@ -712,7 +724,12 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 ctx->PSSetShaderResources(0, 1, &src);
                 auto *s = sampler.Get();
                 ctx->PSSetSamplers(0, 1, &s);
-                ctx->UpdateSubresource(constants.Get(), 0, nullptr, &p, 0, 0);
+                // Mesh, resolve and mask passes share the same constants.
+                if (!lastParams || std::memcmp(&*lastParams, &p, sizeof(p)) != 0)
+                {
+                    ctx->UpdateSubresource(constants.Get(), 0, nullptr, &p, 0, 0);
+                    lastParams = p;
+                }
                 auto *cb = constants.Get();
                 ctx->PSSetConstantBuffers(0, 1, &cb);
             }
@@ -721,6 +738,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 Setup(to, n, ps, src, p);
                 ctx->IASetInputLayout(nullptr);
                 ctx->VSSetShader(screenVS.Get(), nullptr, 0);
+                ++counters.draws;
                 ctx->Draw(3, 0);
                 Unbind();
             }
@@ -745,6 +763,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
                 ctx->VSSetShader(meshVS.Get(), nullptr, 0);
                 ctx->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R32_UINT, 0);
+                ++counters.draws;
                 ctx->DrawIndexed(UINT(mesh.triangles.size() * 3), 0, 0);
                 Unbind();
                 return true;
@@ -752,7 +771,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             template <class Read>
             bool Frame(Note &note, const uint32_t *pixels, int n, bool cacheable, bool hit, bool reuseShadow, Read &&read)
             {
-                if (!Ensure(n))
+                if (!Ensure(n, PaperBending::Curved(note.bending)))
                     return false;
                 CachedTexture temp;
                 ID3D11ShaderResourceView *src = nullptr;
@@ -763,6 +782,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 PaperMesh::Mesh mesh;
                 if (curved)
                 {
+                    ++counters.meshes;
                     mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
                     double left = n, top = n, right = 0, bottom = 0;
                     for (const auto &v : mesh.vertices)
@@ -794,6 +814,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     return false;
                 if (!reuseShadow)
                 {
+                    ++counters.shadows;
                     if (curved)
                     {
                         if (!Mesh(maskA, n, n, mesh, true, nullptr, p))
@@ -1014,7 +1035,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         // that only reshape paper inside the same canvas commit asynchronously.
         // PAPERMESS_SYNC_COMMIT restores waiting on every frame for comparison.
         static const bool syncCommit = _wgetenv(L"PAPERMESS_SYNC_COMMIT") != nullptr;
-        if ((canvasChanged || syncCommit) && HrFailed(renderer.composition->WaitForCommitCompletion(), L"WaitForCommitCompletion")) return fail();
+        ++counters.commits;
+        if (canvasChanged || syncCommit)
+        {
+            const auto start = NowMicros();
+            if (HrFailed(renderer.composition->WaitForCommitCompletion(), L"WaitForCommitCompletion"))
+                return fail();
+            counters.waitMicros += NowMicros() - start;
+        }
         RECT bounds{};
         if (!GetWindowRect(note.hwnd, &bounds))
             return fail();

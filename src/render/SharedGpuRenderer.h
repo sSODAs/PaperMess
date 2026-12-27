@@ -38,6 +38,7 @@ namespace SharedGpu
     {
         uint64_t devices = 0, frames = 0, uploads = 0, hits = 0, failures = 0;
         uint64_t readbacks = 0, presentations = 0, surfaces = 0;
+        uint64_t draws = 0, meshes = 0, shadows = 0, commits = 0, waitMicros = 0;
         size_t textures = 0, pins = 0;
     };
     inline bool enabled = true;
