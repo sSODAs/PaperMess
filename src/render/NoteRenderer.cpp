@@ -20,7 +20,8 @@ int CanvasFor(const Note &note)
 
     canvas = std::max(PAPER_CANVAS, canvas);
     // Bucket canvas sizes to avoid reallocating on every resize step.
-    canvas = ((canvas + 63) / 64) * 64;
+    const int bucket = note.resizing ? 128 : 64;
+    canvas = ((canvas + bucket - 1) / bucket) * bucket;
     RECT current{};
     if ((note.resizing || note.bendingClock) && note.hwnd && GetWindowRect(note.hwnd, &current))
         canvas = std::max(canvas, int(current.right - current.left));

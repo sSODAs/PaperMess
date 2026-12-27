@@ -432,7 +432,7 @@ int RunInteractionBenchmark()
     std::ofstream out(std::filesystem::path(L"outputs/interaction_benchmark.csv"), std::ios::trunc);
     if (!out)
         return 2;
-    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms\n";
+    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations\n";
     g_clickThrough = true;
     RECT work{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
@@ -462,6 +462,7 @@ int RunInteractionBenchmark()
         for (auto &s : stats)
             s.Reset();
         const auto start = Clock::now();
+        const auto initial = SharedGpu::GetStats();
         double elapsed = 0.;
         while ((elapsed = Millis(Clock::now() - start)) < duration)
         {
@@ -472,7 +473,7 @@ int RunInteractionBenchmark()
         const auto &render = stats[static_cast<size_t>(Kind::Render)];
         const double seconds = Millis(Clock::now() - start) / 1000.;
         out << name << ',' << render.count << ',' << double(render.count) / seconds << ','
-            << render.Mean() << ',' << render.P95() << ',' << render.maximum << '\n';
+            << render.Mean() << ',' << render.P95() << ',' << render.maximum << ',' << SharedGpu::GetStats().surfaces - initial.surfaces << '\n';
         enabled = false;
         return true;
     };
@@ -583,6 +584,24 @@ int RunSchedulerTest()
         n.angle += 0.1;
         check("rotation_invalidates_shadow", !(key == ShadowKeyFor(n, CanvasFor(n))));
         n.angle -= 0.1;
+    }
+    {
+        auto &n = *g_notes.front();
+        const int w = n.width, h = n.height;
+        n.resizing = true;
+        SetNoteSize(n, 624, 624);
+        const auto peak = SharedGpu::GetStats();
+        for (int i = 0; i < 3; ++i)
+        {
+            SetNoteSize(n, 192, 192);
+            SetNoteSize(n, 624, 624);
+        }
+        const auto end = SharedGpu::GetStats();
+        check("resize_keeps_capacity", end.surfaces == peak.surfaces &&
+              end.presentations == peak.presentations + 6 && end.failures == peak.failures);
+        n.resizing = false;
+        SetNoteSize(n, w, h);
+        check("resize_releases_capacity", SharedGpu::GetStats().surfaces == end.surfaces + 2);
     }
     check("initial_idle", !RenderSchedulerRunning() && RenderSchedulerPending() == 0);
     auto before = RenderSchedulerFrames();
@@ -843,6 +862,19 @@ int RunGpuRenderTest()
     bool all = true;
     auto check = [&](const char *name, bool ok, const std::string &detail = "")
     {out<<name<<','<<(ok?"ok":"failed")<<','<<detail<<'\n';out.flush();all=all&&ok; };
+    bool identical = true;
+    for (const auto &color : PALETTE)
+        for (int size : {144, 280, 624})
+        {
+            std::vector<uint32_t> row(size);
+            for (int y = 0; y < size; ++y)
+            {
+                PaperMaterial::SurfaceRow(color.body, row.data(), y, size, size, MARGIN);
+                for (int x = 0; x < size; ++x)
+                    identical &= row[x] == PaperMaterial::SurfacePixel(color.body, x, y, size, size, MARGIN);
+            }
+        }
+    check("material_row_parity", identical);
     check("hardware_device", SharedGpu::Available());
     if (!all)
         return 4; // A CPU-only run cannot certify this milestone.

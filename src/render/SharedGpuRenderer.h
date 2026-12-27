@@ -37,7 +37,7 @@ namespace SharedGpu
     struct Stats
     {
         uint64_t devices = 0, frames = 0, uploads = 0, hits = 0, failures = 0;
-        uint64_t readbacks = 0, presentations = 0;
+        uint64_t readbacks = 0, presentations = 0, surfaces = 0;
         size_t textures = 0, pins = 0;
     };
     inline bool enabled = true;

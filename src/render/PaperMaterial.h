@@ -147,8 +147,32 @@ namespace PaperMaterial
         }
         const double rowLight = RowLight(localY, paperH);
         std::fill(out, out + margin, 0u);
-        for (int localX = 0; localX < paperW; ++localX)
-            out[margin + localX] = ShadePixel(base, localX, localY, paperW, paperH, rowLight);
+        // Interior pixels add the same offset to all three integer channels.
+        // Round once and use the pre-clamped colour. Edges retain their own light.
+        if (localY == 0 || localY == paperH - 1 || paperW < 2)
+        {
+            for (int x = 0; x < paperW; ++x)
+                out[margin + x] = ShadePixel(base, x, localY, paperW, paperH, rowLight);
+        }
+        else
+        {
+            uint32_t shades[9]{};
+            for (int i = 0; i < 9; ++i)
+            {
+                auto channel = [&](int shift)
+                {
+                    return uint32_t(std::clamp(int((base >> shift) & 255u) + i - 4, 0, 255)) << shift;
+                };
+                shades[i] = 0xff000000u | channel(16) | channel(8) | channel(0);
+            }
+            out[margin] = ShadePixel(base, 0, localY, paperW, paperH, rowLight);
+            for (int x = 1; x < paperW - 1; ++x)
+            {
+                const double grain = (Noise(x, localY) * 2.0 - 1.0) * TEXTURE_STRENGTH;
+                out[margin + x] = shades[std::clamp(int(rowLight + grain + 4.5), 0, 8)];
+            }
+            out[margin + paperW - 1] = ShadePixel(base, paperW - 1, localY, paperW, paperH, rowLight);
+        }
         std::fill(out + margin + paperW, out + width, 0u);
     }
 

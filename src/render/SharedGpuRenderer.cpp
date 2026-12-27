@@ -260,34 +260,19 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                         HrFailed(layer.target->SetRoot(layer.visual.Get()), L"SetRoot"))
                         return false;
                 }
-                // Reserve modest headroom during interactive growth. Clip the
-                // visual to the active canvas so old pixels cannot leak.
-                if (!layer.surface || layer.size < n || layer.size - n >= 256)
+                // CanvasFor already retains the high-water mark during resize.
+                // Exact capacity makes the first CopyToLayer a complete update.
+                if (layer.surface && layer.activeSize == n)
+                    return true;
+                if (!layer.surface || layer.size < n || layer.size - n >= 128)
                 {
-                    const int reserve = ((n + 63) / 64) * 64;
                     ComPtr<IDCompositionSurface> surface;
-                    if (HrFailed(composition->CreateSurface(reserve, reserve, Format, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface), L"CreateSurface") ||
+                    if (HrFailed(composition->CreateSurface(n, n, Format, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface), L"CreateSurface") ||
                         HrFailed(layer.visual->SetContent(surface.Get()), L"SetContent"))
                         return false;
                     layer.surface = std::move(surface);
-                    layer.size = reserve;
-                    // A new DComp surface requires a complete first update.
-                    POINT offset{};
-                    ComPtr<IDXGISurface> initial;
-                    if (HrFailed(layer.surface->BeginDraw(nullptr, IID_PPV_ARGS(&initial), &offset), L"BeginDraw"))
-                        return false;
-                    ComPtr<ID3D11Texture2D> tex;
-                    HRESULT hr = initial.As(&tex);
-                    if (SUCCEEDED(hr))
-                    {
-                        // DComp may return an atlas: initialize only our update rectangle.
-                        const std::vector<uint32_t> zero(size_t(reserve) * reserve, 0);
-                        const D3D11_BOX box{UINT(offset.x), UINT(offset.y), 0,
-                            UINT(offset.x + reserve), UINT(offset.y + reserve), 1};
-                        ctx->UpdateSubresource(tex.Get(), 0, &box, zero.data(), UINT(reserve * 4), 0);
-                    }
-                    const HRESULT end = layer.surface->EndDraw();
-                    if (HrFailed(hr, L"initial texture query") || HrFailed(end, L"initial EndDraw")) return false;
+                    layer.size = n;
+                    ++counters.surfaces;
                 }
                 const D2D_RECT_F clip{0, 0, float(n), float(n)};
                 if (FAILED(layer.visual->SetClip(clip))) return false;
@@ -299,7 +284,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 POINT offset{};
                 ComPtr<IDXGISurface> surface;
                 const RECT update{0, 0, n, n};
-                if (HrFailed(layer.surface->BeginDraw(&update, IID_PPV_ARGS(&surface), &offset), L"BeginDraw"))
+                if (HrFailed(layer.surface->BeginDraw(layer.size == n ? nullptr : &update, IID_PPV_ARGS(&surface), &offset), L"BeginDraw"))
                     return false;
                 ComPtr<ID3D11Texture2D> texture;
                 HRESULT hr = surface.As(&texture);
