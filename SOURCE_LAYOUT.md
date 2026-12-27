@@ -15,6 +15,8 @@
 Build with `cmake -S . -B build`, then `cmake --build build --config Release`.
 In VS Code, use CMake Tools as the C/C++ configuration provider and select the installed MSVC x64 kit. The C++ extension must parse the CMake target with its actual compiler and include paths. The new source files have explicit prerequisites; no diagnostics are disabled.
 
-The scheduler coalesces animation requests into a single UI-thread queue. It advances every active solver, presents pending frames fairly within a soft budget, and stops the single timer when no work remains. Text editing, rotation and resize remain synchronous. It is not a GPU renderer and cannot preempt an expensive rasterization call.
+Captured motion uses a per-view mailbox. The UI-thread frame clock consumes the latest pointer, samples live resize, advances active solvers and drains the render queue under a soft budget. Release processes final coordinates before ending capture. DirectComposition uses one shared D3D11 device, cached per-window layers and a CPU fallback. A single expensive submission can still exceed the budget.
+
+Run diagnostics in a fresh working directory to preserve prior CSVs. Use `--benchmark-interaction` for scripted motion and resize, `--benchmark` for scheduler workloads, or set `PAPERMESS_MATRIX=1` with `--benchmark` for extra synthetic scenarios. Set `PAPERMESS_STRESS_100=1` for the 100-note variant of `--gpu-lifecycle-stress`. The default device follows the system selection. Use `PAPERMESS_GPU=minimum` or `high` for DXGI preference comparisons. Check the selected device in the local GPU log.
 
 Generated `outputs/` are local benchmark data. Keep original results for comparison; do not put workspace files into git.

@@ -6,6 +6,14 @@
 #include "diagnostics/PaperBenchmark.h"
 #include "diagnostics/HardwareMonitor.h"
 #include "render/PaperMesh.h"
+#include "image/ImageTexture.h"
+
+namespace Sidebar
+{
+    void BenchmarkSlide(bool open);
+    bool BenchmarkStoreRestore(Note &note);
+}
+
 int RunWindowAttachmentTest()
 {
     std::error_code ec;
@@ -314,6 +322,13 @@ int RunPerformanceBaseline(bool cached, const wchar_t *output)
     RECT work{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
         return 3;
+    const bool extended = _wgetenv(L"PAPERMESS_MATRIX") != nullptr;
+    if (extended)
+    {
+        g_folders.push_back(u"Benchmark");
+        if (!Sidebar::Start())
+            return 3;
+    }
     bool ok = phase(0, "initial", 0, [&]()
                     { return Wait(250); });
     for (int count : {1, 10, 25, 50, 100})
@@ -404,12 +419,127 @@ int RunPerformanceBaseline(bool cached, const wchar_t *output)
         if (ok && multi > 1)
             ok = phase(count, "settle_multi", multi, [&]()
                        {for(int i=0;i<multi;++i)FinishPeelGesture(*g_notes[i]);return Wait(3000.); });
+        if (ok && extended)
+        {
+            Note &note = *g_notes.front();
+            auto exercise = [&](const char *name, auto action)
+            {
+                if (ok)
+                    ok = phase(count, name, 1, action);
+            };
+            auto trace = [&](auto step)
+            {
+                for (int i = 0; i < 36; ++i)
+                    if (!step(i) || !Wait(8))
+                        return false;
+                return true;
+            };
+            exercise("rotation", [&] {
+                return trace([&](int i) {
+                    note.angle = (i + 1) * (2 * PAPER_PI / 36);
+                    return RenderNote(note);
+                });
+            });
+            exercise("resize", [&] {
+                note.resizing = true;
+                const bool resized = trace([&](int i) {
+                    const int size = 200 + 24 * (i < 18 ? i : 35 - i);
+                    SetNoteSize(note, size, size);
+                    return note.width == size && note.height == size;
+                });
+                note.resizing = false;
+                return resized && RenderNote(note);
+            });
+            exercise("bend", [&] {
+                PaperBending::Impulse(note.bending, 25.);
+                StartBendingTimer(note);
+                return Wait(2500) && !note.bendingClock;
+            });
+            exercise("peel_stick", [&] {
+                ResetDragMotion(note);
+                ApplyMovePeel(note, 80., 5.);
+                FinishPeelGesture(note);
+                return Wait(3000) && !note.bendingClock;
+            });
+            exercise("image_attach", [&] {
+                // Supply decoded pixels directly. Never read the user's image directory.
+                note.imagePreview = std::make_shared<PaperImage::ImageData>();
+                note.imagePreview->width = note.imagePreview->height = 512;
+                note.imagePreview->pixels.assign(512 * 512 * 4, 255);
+                for (size_t i = 0; i < 512 * 512; ++i)
+                    note.imagePreview->pixels[4 * i + 1] = static_cast<unsigned char>(i / 512);
+                note.imageFile = L"synthetic.png";
+                note.imagePreviewResolution = 512;
+                return RenderNote(note);
+            });
+            exercise("image_resize", [&] {
+                return trace([&](int i) {
+                    const double side = 40 + 2 * i;
+                    note.imageTransform = ImageGeometry::Normalize({40, 40, side, side}, PaperImage::Area(note));
+                    return RenderNote(note);
+                });
+            });
+            exercise("text_edit", [&] {
+                note.editing = true;
+                note.text.assign(1024, L'x');
+                const bool edited = trace([&](int) {
+                    note.text += L" test";
+                    note.caret = note.anchor = note.text.size();
+                    return RenderNote(note);
+                });
+                note.editing = false;
+                note.imageFile.clear();
+                PaperImage::ResetPreview(note);
+                return edited && RenderNote(note);
+            });
+            exercise("sidebar", [&] {
+                Sidebar::BenchmarkSlide(true);
+                if (!Wait(350) || SidebarSliding()) return false;
+                Sidebar::BenchmarkSlide(false);
+                return Wait(350) && !SidebarSliding();
+            });
+            exercise("folder_store_restore", [&] { return Sidebar::BenchmarkStoreRestore(note); });
+            HWND host = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Synthetic host",
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                work.left + 20, work.top + 20, 600, 480, nullptr, nullptr, g_instance, nullptr);
+            exercise("attachment", [&] {
+                if (!host) return false;
+                ShowWindow(host, SW_SHOWNOACTIVATE);
+                note.floating = false;
+                note.targetWindow = host;
+                note.targetTid = GetWindowThreadProcessId(host, &note.targetPid);
+                note.targetOffsetX = note.targetOffsetY = 180;
+                WindowAttachments::Apply();
+                return note.targetWindow == host && note.hwnd;
+            });
+            exercise("minimize_restore", [&] {
+                ShowWindow(host, SW_MINIMIZE);
+                WindowAttachments::Apply();
+                const bool hidden = !note.hwnd;
+                ShowWindow(host, SW_SHOWNOACTIVATE);
+                WindowAttachments::Apply();
+                return hidden && note.hwnd;
+            });
+            ClearWindowBinding(note);
+            if (host) DestroyWindow(host);
+            exercise("create_delete", [&] {
+                for (int i = 0; i < 5; ++i)
+                {
+                    DeleteNote(g_notes.back().get());
+                    if (g_notes.size() != size_t(count - 1) ||
+                        !CreateNoteWindow(std::make_unique<Note>(), {work.left + 200, work.top + 200}))
+                        return false;
+                }
+                return true;
+            });
+        }
         const bool completed = ok;
         const bool cleaned = phase(count, "cleanup", 0, [&]()
                                    {clear();return Wait(250.); });
         ok = completed && cleaned;
     }
     clear();
+    if (extended) Sidebar::Stop();
     enabled = false;
 
     ShutdownRenderScheduler();

@@ -1721,6 +1721,19 @@ namespace Sidebar
         }
     }
 
+    void BenchmarkSlide(bool open) { BeginSlide(open); }
+    bool BenchmarkStoreRestore(Note &note)
+    {
+        if (!SetVisible(note, false))
+            return false;
+        note.folder = 1;
+        Refresh();
+        const bool restored = SetVisible(note, true);
+        note.folder = 0;
+        Refresh();
+        return restored;
+    }
+
     // Isolated diagnostic; no production workspace or user cursor changes.
     unsigned TestDrawerPolish()
     {
