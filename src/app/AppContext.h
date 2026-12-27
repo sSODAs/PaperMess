@@ -136,6 +136,12 @@ struct NoteView
     bool rotating = false;
     bool resizing = false;
     bool resizeTimerActive = false;
+    struct PointerSample
+    {
+        POINT screen;
+        ULONGLONG micros;
+    };
+    std::optional<PointerSample> pendingMove;
     PaperInteraction::Grip resizeGrip = PaperInteraction::Grip::Outside;
     double dragPull = 0.0;
     PaperInteraction::Motion dragMotion;
@@ -248,6 +254,7 @@ void StartBendingTimer(Note &note);
 void QueueAnimationRender(Note &note);
 void ForgetPendingRender(Note &note);
 void ApplyResize(Note &note);
+void ConsumePointer(Note &note);
 void StartResizePacing(Note &note);
 void StopResizePacing(Note &note);
 bool StartFramePacing();
@@ -262,7 +269,7 @@ PaperInteraction::Grip GripAt(const Note &note, POINT cursor);
 LPCWSTR GripCursor(PaperInteraction::Grip grip, double angle);
 HCURSOR RotateCursor();
 void ResetDragMotion(Note &note);
-void ApplyMovePeel(Note &note, double dx, double dy);
+void ApplyMovePeel(Note &note, double dx, double dy, ULONGLONG micros = 0);
 void FinishPeelGesture(Note &note);
 void BringNoteToFront(Note &note);
 void InsertNoteText(Note &note, const std::wstring &value);

@@ -533,6 +533,42 @@ int RunSchedulerTest()
         if (!CreateNoteWindow(std::move(n), POINT{r.left + 200 + i * 25, r.top + 200}))
             return 3;
     }
+    {
+        // Drive the real window procedure without changing the desktop cursor.
+        auto &n = *g_notes.front();
+        const HWND hwnd = n.hwnd;
+        std::ofstream trace("outputs/input_queue_metrics.csv");
+        trace << "simulated_hz,events,overwrites,peak,latest_ok\n";
+        for (int hz : {125, 500, 1000})
+        {
+            SetCapture(hwnd);
+            n.rotating = true;
+            int overwritten = 0;
+            const int events = hz / 60;
+            POINT origin{};
+            ClientToScreen(hwnd, &origin);
+            for (int i = 1; i <= events; ++i)
+            {
+                overwritten += n.pendingMove.has_value();
+                SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(i, 40));
+            }
+            const bool latest = n.pendingMove && n.pendingMove->screen.x == origin.x + events &&
+                                n.pendingMove->screen.y == origin.y + 40 && n.pendingMove->micros;
+            trace << hz << ',' << events << ',' << overwritten << ',' << n.pendingMove.has_value() << ',' << latest << '\n';
+            check("latest_move", latest && overwritten == events - 1);
+            ReleaseCapture();
+            check("lost_capture", !n.pendingMove && !n.rotating);
+        }
+        SetCapture(hwnd);
+        n.rotating = true;
+        n.rotationStart = n.cursorStart = 0;
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20, 40));
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(bounds.right / 2, bounds.bottom / 2 + 50));
+        check("up_flush", !n.pendingMove && !n.rotating && std::abs(n.angle - PAPER_PI / 2) < 0.001);
+        Wait(200);
+    }
     check("initial_idle", !RenderSchedulerRunning() && RenderSchedulerPending() == 0);
     auto before = RenderSchedulerFrames();
     auto duplicates = RenderSchedulerCoalesced();

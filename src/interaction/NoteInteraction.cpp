@@ -93,9 +93,8 @@ void ResetDragMotion(Note &note)
     note.dragClock = NowMicros();
 }
 
-void ApplyDragFlex(Note &note, double dx, double dy)
+void ApplyDragFlex(Note &note, double dx, double dy, ULONGLONG now)
 {
-    const ULONGLONG now = NowMicros();
     const double elapsed = note.dragClock ? double(now - note.dragClock) * 1e-6 : 1. / 60.;
     note.dragClock = now;
     const double distance = note.dragMotion.Sample(dx, dy, elapsed);
@@ -105,7 +104,7 @@ void ApplyDragFlex(Note &note, double dx, double dy)
 
 // Ordinary movement is immediate. Adhesion is a visual/physical response,
 // never a gate that delays the window following the mouse.
-void ApplyMovePeel(Note &note, double dx, double dy)
+void ApplyMovePeel(Note &note, double dx, double dy, ULONGLONG micros)
 {
     const double distance = std::hypot(dx, dy);
     if (distance <= 0.)
@@ -126,7 +125,7 @@ void ApplyMovePeel(Note &note, double dx, double dy)
                 QueueAnimationRender(note);
         }
     }
-    ApplyDragFlex(note, dx, dy);
+    ApplyDragFlex(note, dx, dy, micros ? micros : NowMicros());
 }
 
 void FinishPeelGesture(Note &note)

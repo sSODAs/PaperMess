@@ -18,32 +18,159 @@ bool IsLiveNote(Note *note)
 }
 
 // Sampled by the render scheduler once per frame while a resize handle is held.
+static void ResizeAt(Note &note, POINT cursor)
+{
+    double dx =
+        cursor.x - note.resizeStart.x;
+
+    double dy =
+        cursor.y - note.resizeStart.y;
+
+    double c = std::cos(note.angle);
+    double s = std::sin(note.angle);
+
+    double localX = c * dx + s * dy;
+    double localY = -s * dx + c * dy;
+
+    const auto delta = PaperInteraction::ResizeDelta(note.resizeGrip, localX, localY);
+    const int width = note.resizeStartWidth + static_cast<int>(std::lround(delta.width));
+    const int height = note.resizeStartHeight + static_cast<int>(std::lround(delta.height));
+
+    SetNoteSize(note, width, height);
+
+    if (g_formatTarget == &note)
+        UpdateFormatPanelFromNote(note);
+}
+
 void ApplyResize(Note &note)
 {
-            POINT cursor{};
-            GetCursorPos(&cursor);
+    POINT cursor{};
+    if (GetCursorPos(&cursor))
+        ResizeAt(note, cursor);
+}
 
-            double dx =
-                cursor.x - note.resizeStart.x;
+static void SamplePointer(Note &note, LPARAM coords)
+{
+    POINT screen{GET_X_LPARAM(coords), GET_Y_LPARAM(coords)};
+    if (ClientToScreen(note.hwnd, &screen))
+        note.pendingMove = NoteView::PointerSample{screen, NowMicros()};
+}
 
-            double dy =
-                cursor.y - note.resizeStart.y;
+void ConsumePointer(Note &view)
+{
+    if (!view.pendingMove)
+        return;
+    const auto sample = *view.pendingMove;
+    view.pendingMove.reset();
+    Note *note = &view;
+    const HWND hwnd = note->hwnd;
+    if (!hwnd || GetCapture() != hwnd || !IsWindowVisible(hwnd))
+        return;
+    const POINT cursor = sample.screen;
+    if (note->imageEditing)
+    {
+        const POINT p = cursor;
+        PaperImage::MoveImageGesture(*note, p);
+        return;
+    }
+    if (note->selectingText)
+    {
+        const POINT p = cursor;
+        size_t hit = RichText::Hit(*note, p);
+        if (hit != note->caret)
+        {
+            note->caret = hit;
+            QueueAnimationRender(*note);
+        }
+        return;
+    }
+    if (note->rotating)
+    {
+        RECT window{};
 
-            double c = std::cos(note.angle);
-            double s = std::sin(note.angle);
+        GetWindowRect(hwnd, &window);
 
-            double localX = c * dx + s * dy;
-            double localY = -s * dx + c * dy;
+        double cx =
+            (window.left + window.right) * 0.5;
 
-            const auto delta = PaperInteraction::ResizeDelta(note.resizeGrip, localX, localY);
-            const int width = note.resizeStartWidth + static_cast<int>(std::lround(delta.width));
-            const int height = note.resizeStartHeight + static_cast<int>(std::lround(delta.height));
+        double cy =
+            (window.top + window.bottom) * 0.5;
 
-            SetNoteSize(note, width, height);
+        double dx = cursor.x - cx;
+        double dy = cursor.y - cy;
 
-            if (g_formatTarget == &note)
-                UpdateFormatPanelFromNote(note);
+        if (dx * dx + dy * dy >= 144.0)
+        {
+            double current =
+                std::atan2(dy, dx);
 
+            double next = std::remainder(
+                note->rotationStart +
+                    current -
+                    note->cursorStart,
+                2.0 * PAPER_PI);
+
+            double delta = std::remainder(
+                next - note->angle,
+                2.0 * PAPER_PI);
+
+            if (std::abs(delta) > 0.001)
+            {
+                // One render per frame: mice report far faster than the
+                // display refreshes.
+                note->angle = next;
+                QueueAnimationRender(*note);
+            }
+        }
+
+        return;
+    }
+
+    if (note->dragging)
+    {
+        RECT previous{};
+        GetWindowRect(hwnd, &previous);
+        const int x = cursor.x - note->dragOffset.x;
+        const int y = cursor.y - note->dragOffset.y;
+        if (x == previous.left && y == previous.top)
+            return;
+        const double dx = double(x) - previous.left;
+        const double dy = double(y) - previous.top;
+
+        bool moved = false;
+        if (note->movedForAttachment && note->shadow && note->shadowReady && IsWindowVisible(note->shadow))
+        {
+            // Move note and its shadow in one atomic batch so DWM never
+            // composes them at different positions.
+            HDWP batch = BeginDeferWindowPos(2);
+            const UINT flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+            if (batch)
+                batch = DeferWindowPos(batch, hwnd, nullptr, x, y, 0, 0, flags);
+            if (batch)
+                batch = DeferWindowPos(batch, note->shadow, nullptr, x, y, 0, 0, flags);
+            if (batch)
+            {
+                const bool previousPairUpdate = g_layerPairUpdate;
+                g_layerPairUpdate = true; // WM_WINDOWPOSCHANGED must not re-sync the shadow.
+                moved = EndDeferWindowPos(batch) != FALSE;
+                g_layerPairUpdate = previousPairUpdate;
+            }
+        }
+        if (!moved)
+            moved = SetWindowPos(hwnd, note->movedForAttachment ? nullptr : HWND_TOPMOST, x, y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE | (note->movedForAttachment ? SWP_NOZORDER : 0)) != FALSE;
+        if (moved)
+        {
+            // Check Side Tab contact before expensive paper animation work.
+            // A normal move away from the tab never reveals the drawer.
+            if (dx != 0.0 || dy != 0.0)
+            {
+                note->movedForAttachment = true;
+                SidebarDragMove(*note, cursor);
+            }
+            ApplyMovePeel(*note, dx, dy, sample.micros);
+        }
+    }
 }
 
 LRESULT CALLBACK NoteProc(
@@ -111,8 +238,13 @@ LRESULT CALLBACK NoteProc(
         }
         break;
     }
+    case WM_SHOWWINDOW:
+        if (!wParam)
+            note->pendingMove.reset();
+        break;
     case WM_LBUTTONDOWN:
     {
+        note->pendingMove.reset();
         if (note->imageEditing)
         {
             POINT p{};
@@ -218,141 +350,31 @@ LRESULT CALLBACK NoteProc(
     }
 
     case WM_MOUSEMOVE:
-    {
-        if (note->imageEditing)
+        // Win32 orders the edges. Only motion inside the captured gesture
+        // can be replaced. Resize already samples the cursor on this clock.
+        if (GetCapture() == hwnd)
         {
-            POINT p{};
-            GetCursorPos(&p);
-            PaperImage::MoveImageGesture(*note, p);
-            return 0;
-        }
-        if (note->selectingText)
-        {
-            POINT p{};
-            GetCursorPos(&p);
-            size_t hit = RichText::Hit(*note, p);
-            if (hit != note->caret)
+            if (note->resizing)
             {
-                note->caret = hit;
-                RenderAndSync(*note);
+                if (!note->resizeTimerActive)
+                    ApplyResize(*note);
             }
-            return 0;
-        }
-        if (note->resizing)
-        {
-            // Coalesce mouse events; the timer samples the latest cursor.
-            if (!note->resizeTimerActive)
-                ApplyResize(*note);
-            return 0;
-        }
-
-        if (note->rotating)
-        {
-            POINT cursor{};
-            RECT window{};
-
-            GetCursorPos(&cursor);
-            GetWindowRect(hwnd, &window);
-
-            double cx =
-                (window.left + window.right) * 0.5;
-
-            double cy =
-                (window.top + window.bottom) * 0.5;
-
-            double dx = cursor.x - cx;
-            double dy = cursor.y - cy;
-
-            if (dx * dx + dy * dy >= 144.0)
+            else
             {
-                double current =
-                    std::atan2(dy, dx);
-
-                double next = std::remainder(
-                    note->rotationStart +
-                        current -
-                        note->cursorStart,
-                    2.0 * PAPER_PI);
-
-                double delta = std::remainder(
-                    next - note->angle,
-                    2.0 * PAPER_PI);
-
-                if (std::abs(delta) > 0.001)
-                {
-                    // One render per frame: mice report far faster than the
-                    // display refreshes.
-                    note->angle = next;
-                    QueueAnimationRender(*note);
-                }
-            }
-
-            return 0;
-        }
-
-        if (note->dragging)
-        {
-            // Drop queued mouse moves: the handler reads the live cursor, so
-            // processing each stale event only builds latency.
-            {
-                MSG stale{};
-                while (PeekMessageW(&stale, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE | PM_NOYIELD))
-                {
-                }
-            }
-
-            POINT cursor{};
-            GetCursorPos(&cursor);
-
-            RECT previous{};
-            GetWindowRect(hwnd, &previous);
-            const int x = cursor.x - note->dragOffset.x;
-            const int y = cursor.y - note->dragOffset.y;
-            if (x == previous.left && y == previous.top)
-                return 0;
-            const double dx = double(x) - previous.left;
-            const double dy = double(y) - previous.top;
-
-            bool moved = false;
-            if (note->movedForAttachment && note->shadow && note->shadowReady && IsWindowVisible(note->shadow))
-            {
-                // Move note and its shadow in one atomic batch so DWM never
-                // composes them at different positions.
-                HDWP batch = BeginDeferWindowPos(2);
-                const UINT flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
-                if (batch)
-                    batch = DeferWindowPos(batch, hwnd, nullptr, x, y, 0, 0, flags);
-                if (batch)
-                    batch = DeferWindowPos(batch, note->shadow, nullptr, x, y, 0, 0, flags);
-                if (batch)
-                {
-                    const bool previousPairUpdate = g_layerPairUpdate;
-                    g_layerPairUpdate = true; // WM_WINDOWPOSCHANGED must not re-sync the shadow.
-                    moved = EndDeferWindowPos(batch) != FALSE;
-                    g_layerPairUpdate = previousPairUpdate;
-                }
-            }
-            if (!moved)
-                moved = SetWindowPos(hwnd, note->movedForAttachment ? nullptr : HWND_TOPMOST, x, y, 0, 0,
-                                     SWP_NOSIZE | SWP_NOACTIVATE | (note->movedForAttachment ? SWP_NOZORDER : 0)) != FALSE;
-            if (moved)
-            {
-                // Check Side Tab contact before expensive paper animation work.
-                // A normal move away from the tab never reveals the drawer.
-                if (dx != 0.0 || dy != 0.0)
-                {
-                    note->movedForAttachment = true;
-                    SidebarDragMove(*note, cursor);
-                }
-                ApplyMovePeel(*note, dx, dy);
+                SamplePointer(*note, lParam);
+                if (!StartFramePacing())
+                    ConsumePointer(*note);
             }
         }
-
         return 0;
-    }
 
     case WM_LBUTTONUP:
     {
+        if (GetCapture() == hwnd && !note->resizing)
+        {
+            SamplePointer(*note, lParam);
+            ConsumePointer(*note);
+        }
         if (note->imageEditing)
         {
             PaperImage::FinishImageGesture(*note);
@@ -361,7 +383,14 @@ LRESULT CALLBACK NoteProc(
             return 0;
         }
         const bool wasResizing = note->resizing;
-        if (note->resizing) ApplyResize(*note);
+        if (note->resizing)
+        {
+            POINT up{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (ClientToScreen(hwnd, &up))
+                ResizeAt(*note, up);
+            else
+                ApplyResize(*note);
+        }
         StopResizePacing(*note);
         const bool storeDrop = note->dragging && SidebarDropCandidate(*note);
         if (note->dragging && !storeDrop)
@@ -427,6 +456,7 @@ LRESULT CALLBACK NoteProc(
     }
 
     case WM_CANCELMODE:
+        note->pendingMove.reset();
         StopResizePacing(*note);
         if (note->imageEditing)
         {
@@ -444,6 +474,7 @@ LRESULT CALLBACK NoteProc(
         return 0;
 
     case WM_CAPTURECHANGED:
+        note->pendingMove.reset();
         StopResizePacing(*note);
         if (note->imageEditing)
         {
@@ -676,6 +707,7 @@ LRESULT CALLBACK NoteProc(
     break;
 
     case WM_NCDESTROY:
+        note->pendingMove.reset();
         StopResizePacing(*note);
         g_textureCache.Forget(note);
         SharedGpu::Forget(note);

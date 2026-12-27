@@ -35,10 +35,10 @@ namespace
         return false;
     }
 
-    bool HasResize()
+    bool HasPointerWork()
     {
         for (const auto &n : g_notes)
-            if (n->resizing && n->resizeTimerActive)
+            if (n->pendingMove || (n->resizing && n->resizeTimerActive))
                 return true;
         return false;
     }
@@ -49,7 +49,7 @@ namespace
             !ticking &&
             pending.Empty() &&
             !HasPhysics() &&
-            !HasResize() &&
+            !HasPointerWork() &&
             !SidebarSliding())
         {
             frameTimer.Stop();
@@ -132,8 +132,12 @@ namespace
         // Live resize shares this high-resolution clock. A Win32 SetTimer(16)
         // rounds up to the ~15.6 ms system tick and often fires every ~31 ms.
         for (auto &ptr : g_notes)
-            if (ptr->resizing && ptr->resizeTimerActive)
+        {
+            if (ptr->pendingMove)
+                ConsumePointer(*ptr);
+            else if (ptr->resizing && ptr->resizeTimerActive)
                 ApplyResize(*ptr);
+        }
         if (SidebarSliding())
             SidebarSlideStep();
 
@@ -304,6 +308,7 @@ void ShutdownRenderScheduler()
     for (auto &n : g_notes)
     {
         n->bendingClock = 0;
+        n->pendingMove.reset();
         n->resizeTimerActive = false;
     }
 
