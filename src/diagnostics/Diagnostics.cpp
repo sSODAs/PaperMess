@@ -1043,6 +1043,24 @@ int RunGpuRenderTest()
             POINT outside{rect.left + 1, rect.top + 1};
             check("composition_input_region", WindowFromPoint(inside) == secondView.hwnd &&
                                                   WindowFromPoint(outside) != secondView.hwnd && WindowFromPoint(outside) != secondView.shadow);
+            // Both single-HWND candidates inherit the paper region. Check
+            // whether it includes the full extent of the rendered shadow.
+            HRGN clip = CreateRectRgn(0, 0, 0, 0);
+            RECT box{};
+            const bool region = clip && GetWindowRgn(secondView.hwnd, clip) > NULLREGION &&
+                                GetRgnBox(clip, &box) > NULLREGION;
+            if (clip) DeleteObject(clip);
+            const int canvasSize = rect.right - rect.left;
+            const auto shape = PaperMesh::Build(secondView.width, secondView.height, MARGIN,
+                                                secondView.bending, secondView.angle, canvasSize);
+            const auto mask = PaperMesh::RasterShadow(shape, canvasSize);
+            size_t clipped = 0;
+            for (int y = 0; y < canvasSize; ++y)
+                for (int x = 0; x < canvasSize; ++x)
+                    if ((mask[size_t(y) * canvasSize + x] >> 24) && !PtInRect(&box, POINT{x, y}))
+                        ++clipped;
+            check("single_hwnd_region_probe", region && clipped > 0,
+                  "shadow_pixels_outside_region_bounds=" + std::to_string(clipped));
             // Screen probe confirms actual compositor content, not only successful HRESULTs.
             // This is a diagnostic-only CPU screen sample, not a production readback.
             DwmFlush();

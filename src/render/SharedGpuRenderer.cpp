@@ -110,6 +110,8 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         struct PinPresentation
         {
             CompositionLayer paper, shadow;
+            std::array<POINT, 4 * PaperMesh::ROWS> outline{};
+            bool shaped = false;
         };
         Stats counters;
         // Appends to %LOCALAPPDATA%/PaperMess/gpu.log so a driver reset leaves evidence.
@@ -345,13 +347,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 }
             }
 
-            static bool ShapeInput(Note &note, int n)
+            static bool ShapeInput(Note &note, int n, PinPresentation &pin)
             {
                 // The old layered pixel-alpha hit test is not available for
                 // composition content. Union the mesh strips into a native region.
                 const auto mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
-                std::vector<POINT> points;
-                std::vector<int> counts;
+                std::array<POINT, 4 * PaperMesh::ROWS> points{};
+                std::array<int, PaperMesh::ROWS> counts{};
+                int k = 0;
                 for (int j = 0; j < PaperMesh::ROWS; ++j)
                 {
                     const int a = j * (PaperMesh::COLS + 1), b = a + PaperMesh::COLS;
@@ -359,10 +362,13 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     for (int i : {a, b, c, d})
                     {
                         const auto p = mesh.vertices[i].screen;
-                        points.push_back({LONG(std::lround(p.x + .5)), LONG(std::lround(p.y + .5))});
+                        points[k++] = {LONG(std::lround(p.x + .5)), LONG(std::lround(p.y + .5))};
                     }
-                    counts.push_back(4);
+                    counts[j] = 4;
                 }
+                if (pin.shaped && std::equal(points.begin(), points.end(), pin.outline.begin(),
+                    [](POINT a, POINT b) { return a.x == b.x && a.y == b.y; }))
+                    return true;
                 HRGN region = CreatePolyPolygonRgn(points.data(), counts.data(), int(counts.size()), WINDING);
                 if (!region)
                     return false;
@@ -381,6 +387,8 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     DeleteObject(region);
                     return false;
                 }
+                pin.outline = points;
+                pin.shaped = true;
                 return true;
             }
 
@@ -1021,7 +1029,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         }
         if (geometryChanged)
         {
-            if (!renderer.ShapeInput(note, n))
+            if (!renderer.ShapeInput(note, n, pin))
                 return fail();
         }
         note.shadowReady = true;
