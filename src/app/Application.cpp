@@ -142,6 +142,20 @@ int PaperMessRun(
     if (!RegisterClassW(&panelClass))
         return 1;
 
+    // Release thread-pool waits and D3D objects before DLL teardown, including
+    // diagnostic early returns. The normal path shuts down before UI teardown.
+    struct DiagnosticCleanup
+    {
+        bool active = true;
+        ~DiagnosticCleanup()
+        {
+            if (active)
+            {
+                ShutdownRenderScheduler();
+                SharedGpu::Shutdown();
+            }
+        }
+    } cleanup;
     bool automaticStartup = false;
     const std::wstring args = commandLine ? commandLine : L"";
     const auto first = args.find_first_not_of(L" \t\r\n");
@@ -187,6 +201,7 @@ int PaperMessRun(
             return RunWindowAttachmentTest();
     }
 
+    cleanup.active = false;
     // Keep one normal instance per interactive Windows session. Synthetic tests
     // return above, without opening the production workspace or acquiring this lock.
     HANDLE instanceHandle = CreateMutexW(nullptr, FALSE, L"Local\\PaperMess.Workspace.v1");

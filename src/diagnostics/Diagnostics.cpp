@@ -1011,7 +1011,9 @@ int RunGpuRenderTest()
                     black+=bad; ok=ok&&rendered&&style;
                     frames<<i<<','<<secondView.angle<<','<<secondView.width<<','<<secondView.height<<','<<bad<<','<<style<<','<<rendered<<'\n';
                 }
-                check("native_motion_presentation",ok && SharedGpu::GetStats().presentations==startStats.presentations+120 && SharedGpu::GetStats().readbacks==startStats.readbacks);
+                check("native_motion_presentation",ok && SharedGpu::GetStats().presentations==startStats.presentations+120 && SharedGpu::GetStats().readbacks==startStats.readbacks,
+                      "presentations="+std::to_string(SharedGpu::GetStats().presentations-startStats.presentations)+
+                      ";readbacks="+std::to_string(SharedGpu::GetStats().readbacks-startStats.readbacks));
                 DestroyWindow(backdrop);
                 check("native_motion_screen_sampling",sampled>0 && black==0,"black_edge_samples="+std::to_string(black)+";samples="+std::to_string(sampled));
             }
