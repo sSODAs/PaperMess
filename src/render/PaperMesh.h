@@ -28,18 +28,30 @@ namespace PaperMesh
     {
         int a, b, c;
     };
+    constexpr auto Topology()
+    {
+        std::array<Triangle, COLS * ROWS * 2> result{};
+        int k = 0;
+        for (int j = 0; j < ROWS; ++j)
+            for (int i = 0; i < COLS; ++i)
+            {
+                const int a = j * (COLS + 1) + i, b = a + 1, d = a + COLS + 1, e = d + 1;
+                result[k++] = {a, b, e};
+                result[k++] = {a, e, d};
+            }
+        return result;
+    }
+
     struct Mesh
     {
-        std::vector<Vertex> vertices;
-        std::vector<Triangle> triangles;
+        std::array<Vertex, (COLS + 1) * (ROWS + 1)> vertices;
+        static constexpr auto triangles = Topology();
     };
 
     inline Mesh Build(int width, int height, int margin, const PaperBending::State &bending,
                       double angle, int canvas)
     {
         Mesh mesh;
-        mesh.vertices.reserve((COLS + 1) * (ROWS + 1));
-        mesh.triangles.reserve(COLS * ROWS * 2);
         const double cx = (width - 1) * 0.5, cy = (height - 1) * 0.5;
         const double center = (canvas - 1) * 0.5;
         const double c = std::cos(angle), s = std::sin(angle);
@@ -62,16 +74,9 @@ namespace PaperMesh
                 Vec2 screen{center + c * x - s * y, center + s * x + c * y};
                 Vec2 shadow{screen.x + PaperMaterial::SHADOW_OFFSET_X + p.z * 0.10 + bending.lift * 0.12,
                             screen.y + PaperMaterial::SHADOW_OFFSET_Y + p.z * 0.12 + bending.lift * 0.16};
-                mesh.vertices.push_back({screen, shadow, u, v, p.z, {nxScreen, nyScreen, nz}, light});
+                mesh.vertices[j * (COLS + 1) + i] = {screen, shadow, u, v, p.z, {nxScreen, nyScreen, nz}, light};
             }
         }
-        for (int j = 0; j < ROWS; ++j)
-            for (int i = 0; i < COLS; ++i)
-            {
-                const int a = j * (COLS + 1) + i, b = a + 1, d = a + COLS + 1, e = d + 1;
-                mesh.triangles.push_back({a, b, e});
-                mesh.triangles.push_back({a, e, d});
-            }
         return mesh;
     }
 

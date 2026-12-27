@@ -27,6 +27,28 @@ namespace
     uint64_t coalesced = 0, frames = 0;
     void OnTick();
 
+    // Compare against the last presented pose so small changes accumulate.
+    // Segment displacements are bounded by length * absolute angle change.
+    bool VisibleMotion(const Note &note)
+    {
+        if (!note.shadowReady || !note.shadowStamp || note.previewFrame)
+            return true;
+        const auto &last = *note.shadowStamp;
+        const auto &pose = note.bending;
+        if (last.width != note.width || last.height != note.height ||
+            last.rotation != note.angle || last.curved != PaperBending::Curved(pose))
+            return true;
+        if (!last.curved)
+            return false;
+        if (last.pins != pose.pinRows)
+            return true;
+        double bound = std::abs(last.lift - pose.lift);
+        const double step = (note.height - 2.0 * MARGIN) / PaperBending::ROWS;
+        for (int i = 0; i < PaperBending::ROWS; ++i)
+            bound += 1.25 * step * std::abs(last.angles[i] - pose.angle[i]);
+        return bound >= 0.1;
+    }
+
     bool HasPhysics()
     {
         for (const auto &n : g_notes)
@@ -172,7 +194,7 @@ namespace
                 PaperBenchmark::Scope perf(PaperBenchmark::Kind::Physics);
                 PaperPeel::Advance(n.peel, n.bending, dt);
             }
-            if (previous.angle != n.bending.angle || previous.lift != n.bending.lift || previous.pinRows != n.bending.pinRows)
+            if ((previous.angle != n.bending.angle || previous.lift != n.bending.lift || previous.pinRows != n.bending.pinRows) && VisibleMotion(n))
             {
                 if (!pending.Push(&n))
                     ++coalesced;

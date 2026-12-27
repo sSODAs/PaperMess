@@ -161,7 +161,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             ComPtr<ID3D11InputLayout> layout;
             ComPtr<ID3D11RasterizerState> raster;
             ComPtr<ID3D11SamplerState> sampler;
-            ComPtr<ID3D11Buffer> vertices, constants;
+            ComPtr<ID3D11Buffer> vertices, indices, constants;
             std::array<CachedTexture, CacheCapacity> cache{};
             uint64_t clock = 0;
             int capacity = 0;
@@ -485,11 +485,19 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 if (FAILED(device->CreateSamplerState(&sd, &sampler)))
                     return false;
                 D3D11_BUFFER_DESC bd{};
-                bd.ByteWidth = UINT(sizeof(Vertex) * PaperMesh::COLS * PaperMesh::ROWS * 6);
+                bd.ByteWidth = UINT(sizeof(Vertex) * (PaperMesh::COLS + 1) * (PaperMesh::ROWS + 1));
                 bd.Usage = D3D11_USAGE_DYNAMIC;
                 bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
                 bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
                 if (FAILED(device->CreateBuffer(&bd, nullptr, &vertices)))
+                    return false;
+                bd = {};
+                static_assert(sizeof(PaperMesh::Triangle) == 3 * sizeof(UINT));
+                bd.ByteWidth = sizeof(PaperMesh::Mesh::triangles);
+                bd.Usage = D3D11_USAGE_IMMUTABLE;
+                bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+                D3D11_SUBRESOURCE_DATA topology{PaperMesh::Mesh::triangles.data()};
+                if (FAILED(device->CreateBuffer(&bd, &topology, &indices)))
                     return false;
                 bd = {};
                 bd.ByteWidth = sizeof(Params);
@@ -552,6 +560,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 raster.Reset();
                 sampler.Reset();
                 vertices.Reset();
+                indices.Reset();
                 constants.Reset();
             }
 
@@ -723,13 +732,11 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     return false;
                 auto *dst = static_cast<Vertex *>(map.pData);
                 UINT count = 0;
-                for (const auto &t : mesh.triangles)
-                    for (int i : {t.a, t.b, t.c})
-                    {
-                        const auto &v = mesh.vertices[i];
-                        auto xy = shadow ? v.shadow : v.screen;
-                        dst[count++] = {float((xy.x + .5) * 2 / canvas - 1), float(1 - (xy.y + .5) * 2 / canvas), float(v.u), float(v.v), float(v.light)};
-                    }
+                for (const auto &v : mesh.vertices)
+                {
+                    const auto xy = shadow ? v.shadow : v.screen;
+                    dst[count++] = {float((xy.x + .5) * 2 / canvas - 1), float(1 - (xy.y + .5) * 2 / canvas), float(v.u), float(v.v), float(v.light)};
+                }
                 ctx->Unmap(vertices.Get(), 0);
                 Setup(to, n, shadow ? maskPS.Get() : paperPS.Get(), src, p);
                 ctx->IASetInputLayout(layout.Get());
@@ -737,7 +744,8 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 UINT stride = sizeof(Vertex), offset = 0;
                 ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
                 ctx->VSSetShader(meshVS.Get(), nullptr, 0);
-                ctx->Draw(count, 0);
+                ctx->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R32_UINT, 0);
+                ctx->DrawIndexed(UINT(mesh.triangles.size() * 3), 0, 0);
                 Unbind();
                 return true;
             }

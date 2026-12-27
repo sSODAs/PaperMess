@@ -569,6 +569,21 @@ int RunSchedulerTest()
         check("up_flush", !n.pendingMove && !n.rotating && std::abs(n.angle - PAPER_PI / 2) < 0.001);
         Wait(200);
     }
+    {
+        auto &n = *g_notes.front();
+        RECT r{};
+        GetWindowRect(n.hwnd, &r);
+        const auto beforeMove = SharedGpu::GetStats();
+        const bool moved = SetWindowPos(n.hwnd, nullptr, r.left + 5, r.top + 2, 0, 0,
+                                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+        const auto afterMove = SharedGpu::GetStats();
+        check("translation_reuses_surface", moved && beforeMove.frames == afterMove.frames &&
+              beforeMove.uploads == afterMove.uploads && beforeMove.presentations == afterMove.presentations);
+        const auto key = ShadowKeyFor(n, CanvasFor(n));
+        n.angle += 0.1;
+        check("rotation_invalidates_shadow", !(key == ShadowKeyFor(n, CanvasFor(n))));
+        n.angle -= 0.1;
+    }
     check("initial_idle", !RenderSchedulerRunning() && RenderSchedulerPending() == 0);
     auto before = RenderSchedulerFrames();
     auto duplicates = RenderSchedulerCoalesced();
