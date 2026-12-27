@@ -414,18 +414,19 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 attempted = true;
                 const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
                 const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
-                // The renderer only composites small textures into layered windows. Prefer
-                // the integrated GPU: it avoids waking/overloading a discrete card (and its
-                // driver) on hybrid laptops. PAPERMESS_GPU=high restores the old behaviour.
+                // Choose once per shared device. System delegates to the
+                // Windows default. High and minimum use explicit DXGI ordering.
                 const wchar_t *pref = _wgetenv(L"PAPERMESS_GPU");
-                const bool high = pref && _wcsicmp(pref, L"high") == 0;
+                const bool system = !pref || (_wcsicmp(pref, L"minimum") && _wcsicmp(pref, L"high"));
+                const auto preference = pref && !_wcsicmp(pref, L"high")
+                    ? DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE : DXGI_GPU_PREFERENCE_MINIMUM_POWER;
                 std::wstring chosen;
                 ComPtr<IDXGIFactory6> factory;
-                if (!high && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+                if (!system && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
                     for (UINT i = 0; !device; ++i)
                     {
                         ComPtr<IDXGIAdapter1> adapter;
-                        if (FAILED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IID_PPV_ARGS(&adapter))))
+                        if (FAILED(factory->EnumAdapterByGpuPreference(i, preference, IID_PPV_ARGS(&adapter))))
                             break;
                         DXGI_ADAPTER_DESC1 d{};
                         adapter->GetDesc1(&d);
@@ -446,6 +447,12 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                                                  UINT(std::size(levels)), D3D11_SDK_VERSION, &device, nullptr, &ctx)))
                         return false;
                     chosen = L"(system default)";
+                    ComPtr<IDXGIDevice> dxgi;
+                    ComPtr<IDXGIAdapter> adapter;
+                    DXGI_ADAPTER_DESC desc{};
+                    if (SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+                        SUCCEEDED(adapter->GetDesc(&desc)))
+                        chosen = desc.Description;
                 }
                 Log(L"D3D11 adapter: " + chosen);
                 ComPtr<ID3DBlob> blob;

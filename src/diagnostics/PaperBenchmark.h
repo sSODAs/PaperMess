@@ -44,15 +44,16 @@ namespace PaperBenchmark
                 samples.push_back(ms);
         }
         double Mean() const { return count ? sum / double(count) : 0.; }
-        double P95() const
+        double Percentile(size_t pct) const
         {
             if (samples.empty())
                 return 0.;
             auto s = samples;
-            size_t i = (s.size() * 95 + 99) / 100 - 1;
+            size_t i = (s.size() * pct + 99) / 100 - 1;
             std::nth_element(s.begin(), s.begin() + i, s.end());
             return s[i];
         }
+        double P95() const { return Percentile(95); }
     };
     inline bool enabled = false;
     inline uint64_t textureHits = 0, textureMisses = 0, shadowHits = 0, shadowMisses = 0;

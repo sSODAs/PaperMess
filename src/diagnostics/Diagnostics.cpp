@@ -432,7 +432,7 @@ int RunInteractionBenchmark()
     std::ofstream out(std::filesystem::path(L"outputs/interaction_benchmark.csv"), std::ios::trunc);
     if (!out)
         return 2;
-    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations\n";
+    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations,p50_ms,p99_ms,cpu_machine_pct,working_mib,private_mib,local_mib,nonlocal_mib,uploads,readbacks,failures,presentations\n";
     g_clickThrough = true;
     RECT work{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
@@ -463,6 +463,7 @@ int RunInteractionBenchmark()
             s.Reset();
         const auto start = Clock::now();
         const auto initial = SharedGpu::GetStats();
+        const auto resources = Sample();
         double elapsed = 0.;
         while ((elapsed = Millis(Clock::now() - start)) < duration)
         {
@@ -472,8 +473,19 @@ int RunInteractionBenchmark()
         }
         const auto &render = stats[static_cast<size_t>(Kind::Render)];
         const double seconds = Millis(Clock::now() - start) / 1000.;
+        const auto after = Sample();
+        const auto gpu = SharedGpu::GetStats();
+        const auto memory = SharedGpu::QueryMemory();
         out << name << ',' << render.count << ',' << double(render.count) / seconds << ','
-            << render.Mean() << ',' << render.P95() << ',' << render.maximum << ',' << SharedGpu::GetStats().surfaces - initial.surfaces << '\n';
+            << render.Mean() << ',' << render.P95() << ',' << render.maximum << ',' << gpu.surfaces - initial.surfaces
+            << ',' << render.Percentile(50) << ',' << render.Percentile(99)
+            << ',' << (after.valid && resources.valid ? std::to_string((after.cpuMs - resources.cpuMs) /
+                (10. * seconds * GetActiveProcessorCount(ALL_PROCESSOR_GROUPS))) : "N/A")
+            << ',' << after.workingMiB << ',' << after.privateMiB
+            << ',' << (memory.localValid ? std::to_string(memory.localUsage / 1048576.) : "N/A")
+            << ',' << (memory.nonLocalValid ? std::to_string(memory.nonLocalUsage / 1048576.) : "N/A")
+            << ',' << gpu.uploads - initial.uploads << ',' << gpu.readbacks - initial.readbacks
+            << ',' << gpu.failures - initial.failures << ',' << gpu.presentations - initial.presentations << '\n';
         enabled = false;
         return true;
     };
