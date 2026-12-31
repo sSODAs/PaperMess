@@ -210,6 +210,7 @@ namespace
 
         const auto start = PaperBenchmark::Clock::now();
 
+        SharedGpu::BeginBatch();
         while (!pending.Empty())
         {
             Note *n = pending.Pop();
@@ -235,6 +236,7 @@ namespace
             }
         }
 
+        SharedGpu::EndBatch();
         const double tickMs = PaperBenchmark::Millis(
             PaperBenchmark::Clock::now() - tickStart);
 

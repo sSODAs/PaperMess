@@ -49,8 +49,8 @@ namespace WorkspaceStore
     static_assert(PaperFormat::MIN_SIZE == 144 && PaperFormat::MAX_SIZE == 624);
     static_assert(std::size(PaperFormat::FONTS) == 6 && COLOR_COUNT == 5);
     static_assert(MAX_NOTE_LENGTH == MAX_TEXT);
-    inline Style ToStyle(NoteStyle s) { return {uint32_t(s.size), uint32_t(s.face), uint32_t(s.ink), uint32_t(s.weight), uint32_t(s.decoration)}; }
-    inline NoteStyle FromStyle(const Style &s) { return {int(s.size), int(s.face), COLORREF(s.ink), int(s.weight), int(s.decoration)}; }
+    inline Style ToStyle(NoteStyle s) { return {uint32_t(s.size), uint32_t(s.face), uint32_t(s.ink), uint32_t(s.weight), uint32_t(s.decoration), s.highlight}; }
+    inline NoteStyle FromStyle(const Style &s) { return {int(s.size), int(s.face), COLORREF(s.ink), int(s.weight), int(s.decoration), s.highlight}; }
     bool Capture(Workspace &ws)
     {
         std::vector<Note *> ordered;
@@ -71,6 +71,7 @@ namespace WorkspaceStore
             r.title.assign(n.title.begin(), n.title.end());
             r.imageFile.assign(n.imageFile.begin(), n.imageFile.end());
             r.imageTransform=n.imageTransform;
+            r.imageBehindText=n.imageBehindText;
             r.modified = n.modified;
             r.x = int32_t(n.center.x);
             r.y = int32_t(n.center.y);
@@ -140,6 +141,7 @@ namespace WorkspaceStore
             n->title.assign(r.title.begin(), r.title.end());
             n->imageFile.assign(r.imageFile.begin(), r.imageFile.end());
             n->imageTransform=r.imageTransform;
+            n->imageBehindText=r.imageBehindText;
             n->text.assign(r.text.begin(), r.text.end());
             n->anchor = n->caret = n->text.size();
             for (auto &s : r.styles)

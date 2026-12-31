@@ -1,4 +1,4 @@
-#include <future>
+﻿#include <future>
 #include "app/AppContext.h"
 #include <map>
 #include "ui/ModernPanel.h"
@@ -32,6 +32,20 @@ namespace Sidebar
     inline HFONT renameFont = nullptr;
     inline Note *rowDrag = nullptr;
     inline Note *incoming = nullptr;
+    inline bool compactDrag = false;
+    inline void SetCompactDrag(Note &n, bool compact)
+    {
+        if (compactDrag == compact) return;
+        BOOL cloak = compact ? TRUE : FALSE;
+        if (n.hwnd && FAILED(DwmSetWindowAttribute(n.hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) return;
+        if (n.shadow && FAILED(DwmSetWindowAttribute(n.shadow, DWMWA_CLOAK, &cloak, sizeof(cloak))) && compact)
+        {
+            BOOL restore = FALSE;
+            if (n.hwnd) DwmSetWindowAttribute(n.hwnd, DWMWA_CLOAK, &restore, sizeof(restore));
+            return;
+        }
+        compactDrag = compact;
+    }
     inline POINT rowStart{}, dragCursor{};
     inline std::vector<std::pair<int, RECT>> hits;
     inline std::vector<Note *> shownRows;
@@ -312,6 +326,13 @@ namespace Sidebar
     {
         if (renamingNote || renameFolder > 0)
         {
+            if (msg == WM_KEYDOWN && w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000))
+            {
+                SendMessageW(h, EM_SETSEL, 0, -1);
+                return 0;
+            }
+            if (msg == WM_CHAR && w == 1)
+                return 0;
             if (msg == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE))
             {
                 FinishNoteName(w == VK_RETURN);
@@ -622,7 +643,7 @@ namespace Sidebar
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
         // Opening, collapsing or relayout can raise the drawer again.
-        if (incoming)
+        if (incoming && !compactDrag)
             EnsureDragPairAboveDrawer(*incoming);
 
         if (!pulling && !sliding)
@@ -669,7 +690,12 @@ namespace Sidebar
         }
         Layout();
         if (incoming && expanded)
+        {
+            RECT bounds{};
+            if (GetWindowRect(hwnd, &bounds))
+                SetCompactDrag(*incoming, PtInRect(&bounds, dragCursor) != FALSE);
             UpdateDropHover(dragCursor);
+        }
         // WM_PAINT is low priority and can starve behind mouse input mid-drag.
         UpdateWindow(hwnd);
     }
@@ -769,10 +795,20 @@ namespace Sidebar
                   true);
 
             g.ResetTransform();
+            if (compactDrag && incoming)
+            {
+                POINT cursor = dragCursor;
+                ScreenToClient(hwnd, &cursor);
+                const int x = std::clamp(int(cursor.x) + 8, 18, std::max(18, w - 30));
+                const int y = std::clamp(int(cursor.y) + 8, 2, std::max(2, h - 30));
+                Round(g, float(x), float(y), 24, 26, 4,
+                      PALETTE[incoming->colorIndex].body & 0xFFFFFF, 0x999999);
+                NoteIcon(g, x + 3, y + 4, 0x555555);
+            }
             return;
         }
 
-        const int capacity = std::max(0, (listBottom - listTop) / 54);
+        const int capacity = std::max(0, (listBottom - listTop) / 74);
 
         noteScroll = std::clamp(noteScroll, 0, std::max(0, int(shownRows.size()) - capacity));
         for (int i = noteScroll; i < int(shownRows.size()) && i < noteScroll + capacity; ++i)
@@ -780,24 +816,49 @@ namespace Sidebar
             Note *n = Live(shownRows[i]);
             if (!n)
                 continue;
-            int y = listTop + (i - noteScroll) * 54, id = ROW_BASE + i;
-            Round(g, 32, float(y), 309, 48, 8, n == selected ? 0xE9E9E9 : hover == id ? 0xF5F5F5
-                                                                      : glass         ? AcrylicSurface::NoFill
-                                                                                      : White);
-            Round(g, 42, float(y + 10), 28, 28, 3, PALETTE[n->colorIndex].body & 0xFFFFFF);
+            int y = listTop + (i - noteScroll) * 74, id = ROW_BASE + i;
+            const bool stored = !n->wantsView;
+            const bool active = n == selected || hover == id;
+            if (stored)
+            {
+                Round(g, 32, float(y), 309, 64, 8,
+                      PALETTE[n->colorIndex].body & 0xFFFFFF);
+            }
+            else
+            {
+                if (active)
+                    Round(g, 32, float(y), 309, 64, 8, 0xE9E9E9);
+                GraphicsPath outline;
+                const float top = float(y);
+                outline.AddArc(32.f, top, 16.f, 16.f, 180.f, 90.f);
+                outline.AddArc(325.f, top, 16.f, 16.f, 270.f, 90.f);
+                outline.AddArc(325.f, top + 48.f, 16.f, 16.f, 0.f, 90.f);
+                outline.AddArc(32.f, top + 48.f, 16.f, 16.f, 90.f, 90.f);
+                outline.CloseFigure();
+                Pen dashed(C(active ? 0x777777 : 0xAAAAAA), 1.2f);
+                const REAL pattern[] = {5.f, 4.f};
+                dashed.SetDashPattern(pattern, 2);
+                g.DrawPath(&dashed, &outline);
+            }
             if (n != renamingNote)
-                Label(g, Preview(*n), 80, y + 4, 251, 22, 13, Text, false, n == selected);
+                Label(g, Preview(*n), 44, y + 8, 285, 18, 13, stored ? Text : 0x888888, false, stored);
             else
             {
                 Pen line(C(0x777777), 1.f);
-                g.DrawLine(&line, 80, y + 25, 331, y + 25);
+                g.DrawLine(&line, 44, y + 26, 329, y + 26);
+            }
+            if (stored && n != renamingNote)
+            {
+                std::wstring snippet = n->text.substr(0, 100);
+                for (auto &c : snippet) if (c < 32 || c == RichText::EmptyBox || c == RichText::CheckedBox) c = L' ';
+                Label(g, snippet, 44, y + 26, 285, 16, 11, Text);
             }
             Label(g, std::wstring(!n->wantsView ? L"Stored" : n->hwnd ? L"On screen"
                                                                       : L"Hidden") +
                          (n->targetWindow ? L"  |  Window" : n->floating ? L"  |  Floating"
                                                                          : L"  |  Desktop"),
-                  80, y + 24, 251, 18, 11, Muted);
-            AddHit(id, 32, y, 309, 48);
+                  44, y + (stored ? 43 : 32), 285, 15, 10, stored ? Text : Muted);
+            AddHit(id, 32, y, 309, 64);
         }
         if (shownRows.empty())
             Label(g, Folder() == 0 ? L"No unfiled notes" : L"No notes in this folder", 32, listTop + 12, 309, 38, 13, Muted, true);
@@ -887,7 +948,7 @@ namespace Sidebar
         auto initial = Preview(n);
         initial.resize(std::min(initial.size(), size_t(PaperPersistence::MAX_TITLE)));
         SetWindowTextW(edit, initial.c_str());
-        if (!ShowRenameEditor(80 + BODY_SHIFT, y + 4, 251, 20, initial.size()))
+        if (!ShowRenameEditor(44 + BODY_SHIFT, y + 8, 285, 20, initial.size()))
             FinishNoteName(false);
     }
     inline void AddDefaultFolder()
@@ -1153,6 +1214,7 @@ namespace Sidebar
     {
         if (!incoming)
             return;
+        SetCompactDrag(*incoming, false);
         incoming = nullptr;
         dropFolder = -1;
         dropRaised = false;
@@ -1177,6 +1239,7 @@ namespace Sidebar
             return;
         if (incoming != &n)
         {
+            if (incoming) CancelIncoming();
             FinishNoteName(true);
             incoming = &n;
             dropFolder = -1;
@@ -1193,6 +1256,15 @@ namespace Sidebar
         {
             if (!GripContact(n, p, r))
                 return; // Ordinary note moves never reveal the drawer.
+            // Restore the dragged note's persisted home folder, not the
+            // drawer's session-local selection (which starts at Unfiled).
+            folder = n.folder < g_folders.size() ? n.folder : 0u;
+            selected = &n;
+            noteScroll = 0;
+            if (folder > 0 && (int(folder) < folderScroll ||
+                               int(folder) >= folderScroll + FolderCapacity()))
+                folderScroll = int(folder);
+            ClampFolderScroll();
             autoOpened = true;
             BeginSlide(true);
             if (!GetWindowRect(hwnd, &r))
@@ -1201,6 +1273,7 @@ namespace Sidebar
         else if (autoOpened && !DragNear(DrawerHoverBand(FullDrawerBounds()), p, paper))
         {
             // Once the note and cursor leave the destination, retreat smoothly.
+            SetCompactDrag(n, false);
             autoOpened = false;
             dropRaised = false;
             dropFolder = -1;
@@ -1213,8 +1286,13 @@ namespace Sidebar
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             dropRaised = true;
         }
+        const bool inside = expanded && PtInRect(&r, p);
+        SetCompactDrag(n, inside);
+        Repaint();
         if (isNearDrawer)
-            EnsureDragPairAboveDrawer(n);
+        {
+            if (!compactDrag) EnsureDragPairAboveDrawer(n);
+        }
         else
             dropRaised = false;
         static ULONGLONG lastScroll = 0;
@@ -1336,10 +1414,16 @@ namespace Sidebar
         if (msg == WM_CTLCOLOREDIT && reinterpret_cast<HWND>(l) == edit)
         {
             HDC dc = reinterpret_cast<HDC>(w);
+            COLORREF background = RGB(233, 233, 233);
+            if (auto *note = Live(renamingNote); note && !note->wantsView)
+            {
+                const auto body = PALETTE[note->colorIndex].body;
+                background = RGB((body >> 16) & 255, (body >> 8) & 255, body & 255);
+            }
             SetTextColor(dc, RGB(37, 37, 37));
-            SetBkColor(dc, RGB(233, 233, 233));
+            SetBkColor(dc, background);
             SetBkMode(dc, OPAQUE);
-            SetDCBrushColor(dc, RGB(233, 233, 233));
+            SetDCBrushColor(dc, background);
             return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
         return DefWindowProcW(h, msg, w, l);
@@ -1632,6 +1716,8 @@ namespace Sidebar
             Layout();
             return 0;
         case WM_DESTROY:
+            if (incoming) SetCompactDrag(*incoming, false);
+            compactDrag = false;
             AcrylicSurface::Clear(h);
             sliding = false;
             if (renameFont)
@@ -1945,7 +2031,7 @@ namespace Sidebar
                         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         DragMove(n, blank);
-                        if (aboveOnOpen && DragPairAboveDrawer(n))
+                        if (aboveOnOpen && compactDrag)
                             result |= 512;
                         {
                             Bitmap frame(WIDTH, panelH, PixelFormat32bppPARGB);
@@ -2015,7 +2101,7 @@ namespace Sidebar
                                         Extract(n, motion);
                                         RECT paperRect{};
                                         const bool extracted = n.hwnd && n.shadow && n.wantsView && n.dragging &&
-                                                               GetCapture() == n.hwnd && incoming == &n && DragPairAboveDrawer(n) &&
+                                                               GetCapture() == n.hwnd && incoming == &n && compactDrag &&
                                                                GetWindowRect(n.hwnd, &paperRect) &&
                                                                std::abs((paperRect.left + paperRect.right) / 2 - motion.x) <= 1 &&
                                                                std::abs((paperRect.top + paperRect.bottom) / 2 - motion.y) <= 1;

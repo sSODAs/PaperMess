@@ -562,16 +562,24 @@ int RunInteractionBenchmark()
     std::ofstream out(std::filesystem::path(L"outputs/interaction_benchmark.csv"), std::ios::trunc);
     if (!out)
         return 2;
-    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations,p50_ms,p99_ms,cpu_machine_pct,working_mib,private_mib,local_mib,nonlocal_mib,uploads,readbacks,failures,presentations,draw_calls,render_meshes,shadow_rebuilds,composition_commits,blocking_wait_ms\n";
+    out << "phase,frames,fps,render_mean_ms,render_p95_ms,render_max_ms,surface_allocations,p50_ms,p99_ms,cpu_machine_pct,working_mib,private_mib,local_mib,nonlocal_mib,uploads,readbacks,failures,presentations,draw_calls,render_meshes,shadow_rebuilds,composition_commits,blocking_wait_ms,copied_pixels\n";
     g_clickThrough = true;
     RECT work{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
         return 3;
-    auto n = std::make_unique<Note>();
-    n->text = L"PaperMess interaction benchmark\nDrag and resize";
-    n->width = n->height = 600;
-    if (!CreateNoteWindow(std::move(n), POINT{(work.left + work.right) / 2, (work.top + work.bottom) / 2}))
-        return 3;
+    const bool five = _wgetenv(L"PAPERMESS_FIVE") != nullptr;
+    const int count = five ? 5 : 1;
+    std::array<RECT, 5> origins{};
+    for (int i = 0; i < count; ++i)
+    {
+        auto n = std::make_unique<Note>();
+        n->text = L"PaperMess interaction benchmark\nDrag and resize";
+        n->width = n->height = five ? 280 : 600;
+        POINT center{(work.left + work.right) / 2 + (five ? (i - 2) * 140 : 0),
+                     (work.top + work.bottom) / 2};
+        if (!CreateNoteWindow(std::move(n), center))
+            return 3;
+    }
     Note &note = *g_notes[0];
     if (!Wait(500))
         return 3;
@@ -618,32 +626,45 @@ int RunInteractionBenchmark()
             << ',' << gpu.failures - initial.failures << ',' << gpu.presentations - initial.presentations
             << ',' << gpu.draws - initial.draws << ',' << gpu.meshes - initial.meshes
             << ',' << gpu.shadows - initial.shadows << ',' << gpu.commits - initial.commits
-            << ',' << (gpu.waitMicros - initial.waitMicros) / 1000. << '\n';
+            << ',' << (gpu.waitMicros - initial.waitMicros) / 1000. << ',' << gpu.copiedPixels - initial.copiedPixels << '\n';
         enabled = false;
         return true;
     };
 
-    RECT origin{};
-    GetWindowRect(note.hwnd, &origin);
-    ResetDragMotion(note);
-    bool ok = run("drag", 5000., [&](double t)
-                  {
-        RECT previous{};
-        GetWindowRect(note.hwnd, &previous);
-        const int x = origin.left + int(std::lround(220. * std::sin(t * .005)));
-        const int y = origin.top + int(std::lround(90. * std::sin(t * .0037)));
-        SetWindowPos(note.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        ApplyMovePeel(note, double(x) - previous.left, double(y) - previous.top); });
-    FinishPeelGesture(note);
+    for (int i = 0; i < count; ++i)
+    {
+        GetWindowRect(g_notes[i]->hwnd, &origins[i]);
+        ResetDragMotion(*g_notes[i]);
+    }
+    bool ok = run(five ? "drag_five" : "drag", five ? 12000. : 5000., [&](double t)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            auto &moving = *g_notes[i];
+            RECT previous{};
+            GetWindowRect(moving.hwnd, &previous);
+            const int x = origins[i].left + int(std::lround(220. * std::sin(t * .005 + i)));
+            const int y = origins[i].top + int(std::lround(90. * std::sin(t * .0037 + i)));
+            SetWindowPos(moving.hwnd, HWND_TOPMOST, x, y, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | (five ? SWP_NOZORDER : 0));
+            ApplyMovePeel(moving, double(x) - previous.left, double(y) - previous.top);
+        }
+    });
+    for (auto &item : g_notes)
+        FinishPeelGesture(*item);
     ok = ok && pumpFor(3000.);
-    ShutdownRenderScheduler(); // Flush the drag frame pacing before resizing.
+    ShutdownRenderScheduler();
 
-    note.resizing = true;
-    ok = ok && run("resize", 5000., [&](double t)
-                   { SetNoteSize(note, 600 + int(std::lround(220. * std::sin(t * .004))),
-                                 600 + int(std::lround(180. * std::sin(t * .0029)))); });
-    note.resizing = false;
-    RenderNote(note);
+    if (!five)
+    {
+        note.resizing = true;
+        ok = ok && run("resize", 5000., [&](double t) {
+            SetNoteSize(note, 600 + int(std::lround(220. * std::sin(t * .004))),
+                        600 + int(std::lround(180. * std::sin(t * .0029))));
+        });
+        note.resizing = false;
+        RenderNote(note);
+    }
 
     for (auto &item : g_notes)
         if (IsWindow(item->hwnd))
@@ -755,7 +776,12 @@ int RunSchedulerTest()
         for (auto &n : g_notes)
             QueueAnimationRender(*n);
     check("coalesce", RenderSchedulerRunning() && RenderSchedulerPending() == 5 && RenderSchedulerCoalesced() - duplicates == 95);
+    const auto queuedStart = SharedGpu::GetStats();
     check("drain", Wait(2500) && RenderSchedulerPending() == 0 && !RenderSchedulerRunning() && RenderSchedulerFrames() - before == 5);
+    const auto drained = SharedGpu::GetStats();
+    if (queuedStart.pins == 5 && !_wgetenv(L"PAPERMESS_SYNC_COMMIT"))
+        check("five_note_batch", drained.presentations == queuedStart.presentations + 5 &&
+              drained.commits > queuedStart.commits && drained.commits < queuedStart.commits + 5);
     before = RenderSchedulerFrames();
     for (auto &n : g_notes)
     {
@@ -796,6 +822,27 @@ int RunSchedulerTest()
         n.resizing = false;
         StopResizePacing(n);
         check("resize_paced_by_frame_clock", armed && grew && !RenderSchedulerRunning());
+    }
+    {
+        auto &settling = *g_notes[0];
+        auto &clicked = *g_notes[1];
+        settling.floating = clicked.floating = false;
+        BringNoteToFront(settling);
+        PaperBending::Impulse(settling.bending, 20.);
+        StartBendingTimer(settling);
+        BringNoteToFront(clicked);
+        auto clickedAbove = [&] {
+            std::vector<Note *> order;
+            return OrderedNotes(order) &&
+                   std::find(order.begin(), order.end(), &clicked) >
+                       std::find(order.begin(), order.end(), &settling) &&
+                   GetWindow(clicked.hwnd, GW_HWNDNEXT) == clicked.shadow;
+        };
+        DesktopLayers::Apply();
+        check("click_above_settling_note", settling.bendingClock && clickedAbove());
+        const bool rested = Wait(2500) && !settling.bendingClock;
+        DesktopLayers::Apply();
+        check("click_order_after_settle", rested && clickedAbove());
     }
     for (auto &n : g_notes)
     {
@@ -1042,6 +1089,11 @@ int RunGpuRenderTest()
     const auto mesh = PaperMesh::Build(n.width, n.height, MARGIN, n.bending, n.angle, canvas);
     auto cpuPaper = PaperMesh::RasterPaper(mesh, source.data(), n.width, n.height, MARGIN, canvas, true);
     auto cpuShadow = PaperMesh::RasterShadow(mesh, canvas);
+    if (_wgetenv(L"PAPERMESS_PROFILE_GPU"))
+    {
+        check("gpu_pass_timestamps", SharedGpu::ProfilePasses(n, source.data(), canvas));
+        check("dirty_region_pixel_parity", SharedGpu::VerifyDirtyRegions(n, source.data(), canvas));
+    }
     const bool captured = SharedGpu::Capture(n, source.data(), canvas, false, paper, shadow);
     check("curved_frame", captured && paper.size() == cpuPaper.size() && shadow.size() == cpuShadow.size());
     if (!all)

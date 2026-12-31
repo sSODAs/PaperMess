@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Shared model and cross-module contracts. No implementation include-order dependency.
 #include <windows.h>
 #include <dwmapi.h>
@@ -74,8 +74,9 @@ struct NoteStyle
     int size;
     int face;
     COLORREF ink;
-    int weight = 600;
+    int weight = 400;
     int decoration = 0; // 0 normal, 1 underline, 2 strike
+    uint32_t highlight = 0; // none, mint, pink, lavender, yellow, blue
     bool operator==(const NoteStyle &) const = default;
 };
 
@@ -88,13 +89,14 @@ struct NoteData
     std::wstring text;
     std::wstring imageFile; // workspace-relative asset filename, empty for text-only notes
     ImageGeometry::Transform imageTransform;
+    bool imageBehindText = false;
     std::vector<NoteStyle> richStyles;
     std::vector<int> paragraphStyles;
     int colorIndex = 0;
     int width = DEFAULT_WIDTH;
     int height = DEFAULT_HEIGHT;
     int fontSize = 16;
-    int fontWeight = 600;
+    int fontWeight = 400;
     int fontDecoration = 0;
     uint64_t modified = 0; // UTC FILETIME; zero means unknown (legacy workspace)
     int fontIndex = 0;
@@ -130,6 +132,21 @@ struct NoteView
     std::optional<NoteStyle> typingStyle;
     size_t anchor = 0;
     size_t caret = 0;
+    // Editor history is runtime-only and independent for each note.
+    struct TextSnapshot {
+        std::wstring text;
+        std::vector<NoteStyle> styles;
+        std::vector<int> paragraphs;
+        size_t anchor = 0, caret = 0;
+        std::optional<NoteStyle> typingStyle;
+        int fontSize = 16, fontWeight = 400, fontDecoration = 0, fontIndex = 0;
+        COLORREF inkColor = RGB(24, 24, 20);
+        int horizontalAlign = 0, verticalAlign = 0;
+        bool imageBehindText = false;
+    };
+    std::vector<TextSnapshot> undoStack, redoStack;
+    ULONGLONG lastTypingMillis = 0;
+    bool typingSequence = false;
     bool selectingText = false;
     bool dragging = false;
     bool movedForAttachment = false;

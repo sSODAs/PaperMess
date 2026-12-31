@@ -101,7 +101,7 @@ PaperTextureKey TextureKeyFor(Note &note)
     return {note.width, note.height, note.colorIndex, note.horizontalAlign, note.verticalAlign,
             RichText::Default(note), note.text, note.richStyles, note.paragraphStyles,
             note.editing, selection, selection ? a : 0, selection ? b : 0,
-            note.imageFile, PaperImage::Resolution(note), note.imageTransform, note.imageEditing};
+            note.imageFile, PaperImage::Resolution(note), note.imageTransform, note.imageEditing, note.imageBehindText};
 }
 PaperRenderCache::ShadowKey<PaperBending::ROWS> ShadowKeyFor(const Note &note, int canvas)
 {
@@ -157,7 +157,7 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
     std::iota(rows.begin(), rows.end(), 0);
     std::for_each(std::execution::par, rows.begin(), rows.end(), [&](int y)
                   { PaperMaterial::SurfaceRow(paper.body, pixels + size_t(y) * width, y, width, height, MARGIN); });
-    if (!note.imageFile.empty())
+    if (!note.imageFile.empty() && note.imageBehindText)
         PaperImage::Composite(note, pixels);
     richOK = RichText::Draw(memoryDC, note, pixels);
     if (!richOK)
@@ -179,6 +179,8 @@ bool BuildPaperTexture(Note &note, HDC screenDC, std::vector<uint32_t> &out, boo
         }
     }
     GdiFlush();
+    if (!note.imageFile.empty() && !note.imageBehindText)
+        PaperImage::Composite(note, pixels);
     if (note.imageEditing)
         PaperImage::DrawEditor(note, pixels);
     // Clear the margin and force the paper opaque; branch-free inner loop.

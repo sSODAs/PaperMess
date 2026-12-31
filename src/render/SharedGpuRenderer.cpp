@@ -41,7 +41,7 @@ float4 PaperPS(MeshOutput i) : SV_Target {
     float4 c=source.Sample(linearBorder,(uv+0.5)/geom.yz);
     return float4(min(c.rgb*i.light,c.aaa),c.a);
 }
-float4 MaskPS(MeshOutput i) : SV_Target { return float4(0,0,0,1); }
+float4 MaskPS(MeshOutput i) : SV_Target { return float4(1,0,0,0); }
 float4 ScreenVS(uint id : SV_VertexID) : SV_Position {
     return float4(id==2 ? 3 : -1, id==1 ? -3 : 1, 0, 1);
 }
@@ -68,22 +68,26 @@ float4 FlatShadowPS(float4 p : SV_Position) : SV_Target {
     return float4(0,0,0,(1-smoothstep(0,shade.x,dist))*shade.y*(0.75+0.25*depth));
 }
 float4 BlurPS(float4 p : SV_Position) : SV_Target {
-    // Cleared padding and the transparent border extend the active mask
-    // with zeros. Five midpoint reads cover ten equal-weight taps.
+    // Convolving two radius-five boxes gives weights 1..11..1.
+    // Pair adjacent taps using bilinear filtering, once per axis.
     uint w,h;
     source.GetDimensions(w,h);
     float2 inv=1.0/float2(w,h);
-    float2 step=shade.zw;
-    float a=source.Load(int3(int2(p.xy+5*step),0)).a;
-    [unroll] for(int i=-5;i<5;i+=2)
-        a+=2*source.SampleLevel(linearBorder,(p.xy+(i+0.5)*step)*inv,0).a;
-    return float4(0,0,0,a*(1.0/11.0)*shade.y);
+    float a=11*source.Load(int3(int2(p.xy),0)).r;
+    [unroll] for(int i=1;i<=9;i+=2) {
+        float weight=21-2*i;
+        float2 delta=shade.zw*(i+(10-i)/weight);
+        a+=weight*(source.SampleLevel(linearBorder,(p.xy+delta)*inv,0).r+
+                   source.SampleLevel(linearBorder,(p.xy-delta)*inv,0).r);
+    }
+    a*=1.0/121.0;
+    return shade.z != 0 ? float4(a,0,0,0) : float4(0,0,0,a*shade.y);
 }
 )HLSL";
 
         struct Vertex
         {
-            float x, y, u, v, light;
+            float x, y, u, v, light, shadowX, shadowY;
         };
         struct Params
         {
@@ -116,6 +120,8 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             CompositionLayer paper, shadow;
             std::array<POINT, 4 * PaperMesh::ROWS> outline{};
             bool shaped = false;
+            std::optional<PaperMesh::Mesh> pose;
+            RECT dirty{};
         };
         Stats counters;
         // Appends to %LOCALAPPDATA%/PaperMess/gpu.log so a driver reset leaves evidence.
@@ -157,14 +163,71 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             }
         };
 
+        // Diagnostic only. Each interval includes setup, clear and the draw.
+        // D3D11 timestamps measure the complete pipeline, not isolated VS/PS time.
+        struct PassTimer
+        {
+            ComPtr<ID3D11Query> disjoint;
+            std::array<ComPtr<ID3D11Query>, 8> stamps;
+            std::array<const char *, 7> names{};
+            size_t count = 0;
+
+            bool Init(ID3D11Device *device)
+            {
+                D3D11_QUERY_DESC desc{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+                if (FAILED(device->CreateQuery(&desc, &disjoint)))
+                    return false;
+                desc.Query = D3D11_QUERY_TIMESTAMP;
+                for (auto &q : stamps)
+                    if (FAILED(device->CreateQuery(&desc, &q)))
+                        return false;
+                return true;
+            }
+
+            bool Collect(ID3D11DeviceContext *ctx, int frame, std::ostream &out)
+            {
+                const auto deadline = GetTickCount64() + 2000;
+                ctx->Flush();
+                auto fetch = [&](ID3D11Query *query, auto &value)
+                {
+                    HRESULT hr;
+                    while ((hr = ctx->GetData(query, &value, sizeof(value), D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE)
+                    {
+                        if (GetTickCount64() >= deadline)
+                            return false;
+                        Sleep(1);
+                    }
+                    return hr == S_OK;
+                };
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
+                if (!fetch(disjoint.Get(), clock) || clock.Disjoint || !clock.Frequency)
+                    return false;
+                UINT64 previous = 0;
+                if (!fetch(stamps[0].Get(), previous))
+                    return false;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    UINT64 end = 0;
+                    if (!fetch(stamps[i + 1].Get(), end) || end < previous)
+                        return false;
+                    if (frame >= 0)
+                        out << frame << ',' << i << ',' << names[i] << ','
+                            << (end - previous) * 1e6 / clock.Frequency << '\n';
+                    previous = end;
+                }
+                return bool(out);
+            }
+        };
+
         struct Renderer
         {
+            PassTimer *timer = nullptr;
             bool attempted = false, ready = false;
             ComPtr<ID3D11Device> device;
             ComPtr<ID3D11DeviceContext> ctx;
             ComPtr<ID3D11VertexShader> meshVS, screenVS;
             ComPtr<ID3D11PixelShader> paperPS, maskPS, resolvePS, flatPS, flatShadowPS, blurPS;
-            ComPtr<ID3D11InputLayout> layout;
+            ComPtr<ID3D11InputLayout> layout, shadowLayout;
             ComPtr<ID3D11RasterizerState> raster;
             ComPtr<ID3D11SamplerState> sampler;
             ComPtr<ID3D11Buffer> vertices, indices, constants;
@@ -286,18 +349,19 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 layer.activeSize = n;
                 return true;
             }
-            bool CopyToLayer(CompositionLayer &layer, int n)
+            bool CopyToLayer(CompositionLayer &layer, const RECT &update)
             {
                 POINT offset{};
                 ComPtr<IDXGISurface> surface;
-                const RECT update{0, 0, n, n};
-                if (HrFailed(layer.surface->BeginDraw(layer.size == n ? nullptr : &update, IID_PPV_ARGS(&surface), &offset), L"BeginDraw"))
+                if (HrFailed(layer.surface->BeginDraw(&update, IID_PPV_ARGS(&surface), &offset), L"BeginDraw"))
                     return false;
                 ComPtr<ID3D11Texture2D> texture;
                 HRESULT hr = surface.As(&texture);
                 if (SUCCEEDED(hr))
                 {
-                    const D3D11_BOX box{0, 0, 0, UINT(n), UINT(n), 1};
+                    const D3D11_BOX box{UINT(update.left), UINT(update.top), 0,
+                                        UINT(update.right), UINT(update.bottom), 1};
+                    counters.copiedPixels += uint64_t(box.right - box.left) * (box.bottom - box.top);
                     ctx->CopySubresourceRegion(texture.Get(), 0, UINT(offset.x), UINT(offset.y), 0, output.tex.Get(), 0, &box);
                 }
                 const HRESULT end = layer.surface->EndDraw();
@@ -352,11 +416,13 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 }
             }
 
-            static bool ShapeInput(Note &note, int n, PinPresentation &pin)
+            bool ShapeInput(Note &note, int n, PinPresentation &pin)
             {
                 // The old layered pixel-alpha hit test is not available for
                 // composition content. Union the mesh strips into a native region.
-                const auto mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                if (!pin.pose)
+                    pin.pose = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                const auto &mesh = *pin.pose;
                 std::array<POINT, 4 * PaperMesh::ROWS> points{};
                 std::array<int, PaperMesh::ROWS> counts{};
                 int k = 0;
@@ -463,11 +529,14 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 ComPtr<ID3DBlob> blob;
                 if (!Compile("MeshVS", "vs_4_0", blob) || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &meshVS)))
                     return false;
-                const D3D11_INPUT_ELEMENT_DESC elems[] = {
+                D3D11_INPUT_ELEMENT_DESC elems[] = {
                     {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
                     {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
                     {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0}};
                 if (FAILED(device->CreateInputLayout(elems, UINT(std::size(elems)), blob->GetBufferPointer(), blob->GetBufferSize(), &layout)))
+                    return false;
+                elems[0].AlignedByteOffset = offsetof(Vertex, shadowX);
+                if (FAILED(device->CreateInputLayout(elems, UINT(std::size(elems)), blob->GetBufferPointer(), blob->GetBufferSize(), &shadowLayout)))
                     return false;
                 blob.Reset();
                 if (!Compile("ScreenVS", "vs_4_0", blob) || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &screenVS)))
@@ -562,6 +631,7 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 flatShadowPS.Reset();
                 blurPS.Reset();
                 layout.Reset();
+                shadowLayout.Reset();
                 raster.Reset();
                 sampler.Reset();
                 vertices.Reset();
@@ -607,9 +677,10 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 d.Usage = D3D11_USAGE_DEFAULT;
                 return d;
             }
-            bool MakeTarget(Target &t, int n)
+            bool MakeTarget(Target &t, int n, DXGI_FORMAT format = Format)
             {
                 auto d = Desc(n, n);
+                d.Format = format;
                 d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
                 return SUCCEEDED(device->CreateTexture2D(&d, nullptr, &t.tex)) &&
                        SUCCEEDED(device->CreateRenderTargetView(t.tex.Get(), nullptr, &t.rtv)) &&
@@ -634,7 +705,8 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 }
                 if (!curved)
                     return true;
-                return MakeTarget(maskA, capacity) && MakeTarget(maskB, capacity) &&
+                return MakeTarget(maskA, capacity, DXGI_FORMAT_R8_UNORM) &&
+                       MakeTarget(maskB, capacity, DXGI_FORMAT_R8_UNORM) &&
                        MakeTarget(high, capacity * 2);
             }
             bool Texture(Note &note, const uint32_t *pixels, bool cacheable, bool hit, CachedTexture &temp, ID3D11ShaderResourceView *&srv)
@@ -708,6 +780,17 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             }
             void Setup(Target &to, int n, ID3D11PixelShader *ps, ID3D11ShaderResourceView *src, const Params &p)
             {
+                if (timer && timer->count < timer->names.size())
+                {
+                    ctx->End(timer->stamps[timer->count].Get());
+                    timer->names[timer->count++] =
+                        ps == paperPS.Get() ? "MeshVS+PaperPS" :
+                        ps == maskPS.Get() ? "MeshVS+MaskPS" :
+                        ps == resolvePS.Get() ? "ScreenVS+ResolvePS" :
+                        ps == flatPS.Get() ? "ScreenVS+FlatPS" :
+                        ps == flatShadowPS.Get() ? "ScreenVS+FlatShadowPS" :
+                        p.shade[2] ? "ScreenVS+BlurPS_H" : "ScreenVS+BlurPS_V";
+                }
                 Unbind();
                 auto *rt = to.rtv.Get();
                 ctx->OMSetRenderTargets(1, &rt, nullptr);
@@ -745,19 +828,22 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
             bool Mesh(Target &to, int n, int canvas, const PaperMesh::Mesh &mesh, bool shadow,
                       ID3D11ShaderResourceView *src, const Params &p)
             {
-                D3D11_MAPPED_SUBRESOURCE map{};
-                if (FAILED(ctx->Map(vertices.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
-                    return false;
-                auto *dst = static_cast<Vertex *>(map.pData);
-                UINT count = 0;
-                for (const auto &v : mesh.vertices)
+                // The mask pass consumes the paper pass's buffer with a different position offset.
+                if (!shadow)
                 {
-                    const auto xy = shadow ? v.shadow : v.screen;
-                    dst[count++] = {float((xy.x + .5) * 2 / canvas - 1), float(1 - (xy.y + .5) * 2 / canvas), float(v.u), float(v.v), float(v.light)};
+                    D3D11_MAPPED_SUBRESOURCE map{};
+                    if (FAILED(ctx->Map(vertices.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
+                        return false;
+                    auto *dst = static_cast<Vertex *>(map.pData);
+                    auto x = [canvas](double v) { return float((v + .5) * 2 / canvas - 1); };
+                    auto y = [canvas](double v) { return float(1 - (v + .5) * 2 / canvas); };
+                    for (const auto &v : mesh.vertices)
+                        *dst++ = {x(v.screen.x), y(v.screen.y), float(v.u), float(v.v), float(v.light),
+                                  x(v.shadow.x), y(v.shadow.y)};
+                    ctx->Unmap(vertices.Get(), 0);
                 }
-                ctx->Unmap(vertices.Get(), 0);
                 Setup(to, n, shadow ? maskPS.Get() : paperPS.Get(), src, p);
-                ctx->IASetInputLayout(layout.Get());
+                ctx->IASetInputLayout(shadow ? shadowLayout.Get() : layout.Get());
                 auto *vb = vertices.Get();
                 UINT stride = sizeof(Vertex), offset = 0;
                 ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
@@ -768,8 +854,45 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                 Unbind();
                 return true;
             }
+            // Include both poses so pixels left behind by a moving edge are cleared.
+            // Unchanged triangles outside this rectangle retain their DComp pixels.
+            static RECT ChangedBounds(const PaperMesh::Mesh &oldPose, const PaperMesh::Mesh &next, int n)
+            {
+                RECT bounds{n, n, 0, 0};
+                auto include = [&](PaperMesh::Vec2 p)
+                {
+                    bounds.left = std::min(bounds.left, LONG(std::floor(p.x)));
+                    bounds.top = std::min(bounds.top, LONG(std::floor(p.y)));
+                    bounds.right = std::max(bounds.right, LONG(std::ceil(p.x)));
+                    bounds.bottom = std::max(bounds.bottom, LONG(std::ceil(p.y)));
+                };
+                auto changed = [&](int i)
+                {
+                    const auto &a = oldPose.vertices[i], &b = next.vertices[i];
+                    return a.screen.x != b.screen.x || a.screen.y != b.screen.y ||
+                           a.shadow.x != b.shadow.x || a.shadow.y != b.shadow.y ||
+                           a.u != b.u || a.v != b.v || a.light != b.light;
+                };
+                for (const auto &t : next.triangles)
+                {
+                    if (!changed(t.a) && !changed(t.b) && !changed(t.c))
+                        continue;
+                    for (int i : {t.a, t.b, t.c})
+                    {
+                        include(oldPose.vertices[i].screen);
+                        include(oldPose.vertices[i].shadow);
+                        include(next.vertices[i].screen);
+                        include(next.vertices[i].shadow);
+                    }
+                }
+                RECT canvas{0, 0, n, n}, clipped{};
+                // Ten pixels of blur support plus rasterization and rounding.
+                InflateRect(&bounds, 12, 12);
+                return IntersectRect(&clipped, &bounds, &canvas) ? clipped : canvas;
+            }
+
             template <class Read>
-            bool Frame(Note &note, const uint32_t *pixels, int n, bool cacheable, bool hit, bool reuseShadow, Read &&read)
+            bool Frame(Note &note, const uint32_t *pixels, int n, bool cacheable, bool hit, bool reuseShadow, PinPresentation *pin, Read &&read)
             {
                 if (!Ensure(n, PaperBending::Curved(note.bending)))
                     return false;
@@ -779,11 +902,22 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     return false;
                 const auto p = ParamsFor(note, n);
                 const bool curved = PaperBending::Curved(note.bending);
-                PaperMesh::Mesh mesh;
+
+                PaperMesh::Mesh scratch;
                 if (curved)
                 {
-                    ++counters.meshes;
-                    mesh = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                    if (!reuseShadow || !pin || !pin->pose)
+                    {
+                        ++counters.meshes;
+                        scratch = PaperMesh::Build(note.width, note.height, MARGIN, note.bending, note.angle, n);
+                        if (pin)
+                        {
+                            if (hit && pin->pose)
+                                pin->dirty = ChangedBounds(*pin->pose, scratch, n);
+                            pin->pose = scratch;
+                        }
+                    }
+                    const auto &mesh = pin ? *pin->pose : scratch;
                     double left = n, top = n, right = 0, bottom = 0;
                     for (const auto &v : mesh.vertices)
                         for (const auto &xy : {v.screen, v.shadow})
@@ -794,12 +928,22 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                             bottom = (std::max)(bottom, double(xy.y));
                         }
                     SetArea(left, top, right, bottom, n);
+                    if (pin)
+                    {
+                        // Compute the blur inputs beyond the copied rectangle too.
+                        RECT input = pin->dirty;
+                        InflateRect(&input, 11, 11);
+                        RECT clipped{};
+                        if (IntersectRect(&clipped, &input, &area))
+                            area = clipped;
+                    }
                     if (!Mesh(high, n * 2, n, mesh, false, src, p))
                         return false;
                     Screen(output, n, resolvePS.Get(), high.srv.Get(), p);
                 }
                 else
                 {
+                    if (pin) pin->pose.reset();
                     const double c = std::abs(std::cos(note.angle)), s = std::abs(std::sin(note.angle));
                     const double halfW = (c * note.width + s * note.height) * 0.5;
                     const double halfH = (s * note.width + c * note.height) * 0.5;
@@ -817,16 +961,10 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
                     ++counters.shadows;
                     if (curved)
                     {
-                        if (!Mesh(maskA, n, n, mesh, true, nullptr, p))
+                        if (!Mesh(maskA, n, n, pin ? *pin->pose : scratch, true, nullptr, p))
                             return false;
                         auto b = p;
                         b.shade[1] = 1;
-                        b.shade[2] = 1;
-                        b.shade[3] = 0;
-                        Screen(maskB, n, blurPS.Get(), maskA.srv.Get(), b);
-                        b.shade[2] = 0;
-                        b.shade[3] = 1;
-                        Screen(maskA, n, blurPS.Get(), maskB.srv.Get(), b);
                         b.shade[2] = 1;
                         b.shade[3] = 0;
                         Screen(maskB, n, blurPS.Get(), maskA.srv.Get(), b);
@@ -961,6 +1099,57 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         return Renderer::PrepareShadow(note, false);
     }
 
+    namespace
+    {
+        struct Submission
+        {
+            Note *note;
+            HWND hwnd;
+            bool reshape;
+        };
+        std::array<Submission, 32> submissions{};
+        size_t submitted = 0;
+        bool batching = false;
+    }
+
+    void BeginBatch() { batching = true; }
+
+    void EndBatch()
+    {
+        batching = false;
+        if (!submitted)
+            return;
+        const size_t count = submitted;
+        submitted = 0;
+        const bool committed = renderer.composition &&
+            !HrFailed(renderer.composition->Commit(), L"Batch commit");
+        if (committed)
+            ++counters.commits;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto entry = submissions[i];
+            if (!IsLiveNote(entry.note) || entry.note->hwnd != entry.hwnd)
+                continue;
+            auto it = renderer.pins.find(entry.note);
+            if (it == renderer.pins.end())
+                continue;
+            auto &pin = it->second;
+            if (committed && (!entry.reshape ||
+                renderer.ShapeInput(*entry.note, pin.paper.activeSize, pin)))
+            {
+                ++counters.presentations;
+                continue;
+            }
+            // A failed asynchronous submission must not leave a stale cache hit.
+            ++counters.failures;
+            entry.note->shadowReady = false;
+            entry.note->shadowStamp.reset();
+            renderer.ReleasePin(entry.note, true);
+            renderer.failedPins.insert(entry.note);
+            RenderNote(*entry.note);
+        }
+    }
+
     bool Present(Note &note, HDC screen, const uint32_t *pixels, int n, POINT *destination,
                  bool cacheable, bool textureHit, bool reuseShadow)
     {
@@ -1020,9 +1209,27 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         if (!renderer.EnsureLayer(pin.paper, note.hwnd, n) ||
             !renderer.EnsureLayer(pin.shadow, note.shadow, n))
             return fail();
-        if (!renderer.Frame(note, pixels, n, cacheable, textureHit, reuseShadow, [&](bool shadow)
-                            { return renderer.CopyToLayer(shadow ? pin.shadow : pin.paper, n); }))
+        if (canvasChanged || !note.shadowReady || !note.shadowStamp || !note.shadowStamp->curved)
+            pin.pose.reset();
+        pin.dirty = {0, 0, n, n};
+        if (!renderer.Frame(note, pixels, n, cacheable, textureHit, reuseShadow, &pin, [&](bool shadow)
+                            { return renderer.CopyToLayer(shadow ? pin.shadow : pin.paper, pin.dirty); }))
             return fail();
+        static const bool syncCommit = _wgetenv(L"PAPERMESS_SYNC_COMMIT") != nullptr;
+        RECT current{};
+        if (batching && !canvasChanged && !syncCommit && GetWindowRect(note.hwnd, &current) &&
+            current.left == destination->x && current.top == destination->y &&
+            current.right - current.left == n && current.bottom - current.top == n)
+        {
+            submissions[submitted++] = {&note, note.hwnd, geometryChanged};
+            note.shadowReady = true;
+            if (submitted == submissions.size())
+            {
+                EndBatch();
+                BeginBatch();
+            }
+            return true;
+        }
         // Publish the new paper and shadow content before exposing the new
         // native input region. Commit is asynchronous; on geometry changes
         // wait for the compositor to process it before changing the HWND mask.
@@ -1034,7 +1241,6 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         // 64 px canvas bucket), so HWND bounds and content stay together. Frames
         // that only reshape paper inside the same canvas commit asynchronously.
         // PAPERMESS_SYNC_COMMIT restores waiting on every frame for comparison.
-        static const bool syncCommit = _wgetenv(L"PAPERMESS_SYNC_COMMIT") != nullptr;
         ++counters.commits;
         if (canvasChanged || syncCommit)
         {
@@ -1072,11 +1278,85 @@ float4 BlurPS(float4 p : SV_Position) : SV_Target {
         return true;
     }
 
+    bool VerifyDirtyRegions(Note &note, const uint32_t *pixels, int canvas)
+    {
+        // Reconstruct retained layers using only the proposed dirty boxes, then
+        // compare every pixel against a full draw including the erased edges.
+        PinPresentation pin;
+        Note sample;
+        sample.width = note.width;
+        sample.height = note.height;
+        sample.bending = note.bending;
+        std::vector<uint32_t> retained[2], rendered(size_t(canvas) * canvas);
+        for (auto &layer : retained)
+            layer.resize(rendered.size());
+        bool partial = false, ok = true;
+        for (int i = 0; i < 8 && ok; ++i)
+        {
+            sample.angle = i < 4 ? .12 : -.23;
+            sample.bending.angle.back() = i % 2 ? .15 : .68;
+            pin.dirty = {0, 0, canvas, canvas};
+            ok = renderer.Frame(sample, pixels, canvas, true, i != 0, false, &pin, [&](bool shadow)
+            {
+                if (!renderer.Read(canvas, rendered.data(), size_t(canvas) * 4))
+                    return false;
+                const auto &r = pin.dirty;
+                partial |= r.bottom - r.top < canvas / 2;
+                for (int y = r.top; y < r.bottom; ++y)
+                {
+                    const size_t offset = size_t(y) * canvas + r.left;
+                    std::copy_n(rendered.data() + offset, r.right - r.left, retained[shadow].data() + offset);
+                }
+                return true;
+            });
+            ok = ok && renderer.Frame(sample, pixels, canvas, true, true, false, nullptr, [&](bool shadow)
+            {
+                return renderer.Read(canvas, rendered.data(), size_t(canvas) * 4) &&
+                       retained[shadow] == rendered;
+            });
+        }
+        Forget(&sample);
+        return ok && partial;
+    }
+
+    bool ProfilePasses(Note &note, const uint32_t *pixels, int canvas)
+    {
+        PassTimer timer;
+        std::ofstream out("outputs/gpu_passes.csv");
+        if (!out || !Available() || !timer.Init(renderer.device.Get()))
+            return false;
+        out << "frame,pass,shaders,gpu_us\n";
+        auto *ctx = renderer.ctx.Get();
+        Note sample;
+        sample.width = note.width;
+        sample.height = note.height;
+        for (int i = -8; i < 64; ++i)
+        {
+            sample.angle = .17 + .012 * i;
+            sample.bending = i < 48 ? note.bending : PaperBending::State{};
+            timer.count = 0;
+            ctx->Begin(timer.disjoint.Get());
+            renderer.timer = &timer;
+            const bool ok = renderer.Frame(sample, pixels, canvas, true, i != -8, false, nullptr,
+                                           [](bool) { return true; });
+            renderer.timer = nullptr;
+            ctx->End(timer.stamps[timer.count].Get());
+            ctx->End(timer.disjoint.Get());
+            if (!ok || !timer.count || !timer.Collect(ctx, i, out))
+            {
+                Forget(&sample);
+                return false;
+            }
+        }
+        Forget(&sample);
+        return true;
+    }
+
     bool Capture(Note &note, const uint32_t *pixels, int n, bool hit, std::vector<uint32_t> &paper, std::vector<uint32_t> &shadow)
     {
         if (!Available())
             return false;
-        if (!renderer.Frame(note, pixels, n, true, hit, false, [&](bool shade)
+        if (!renderer.Frame(note, pixels, n, true, hit, false, nullptr, [&](bool shade)
                             {
             auto &out=shade?shadow:paper;out.resize(size_t(n)*n);
             return renderer.Read(n,out.data(),size_t(n)*4); }))

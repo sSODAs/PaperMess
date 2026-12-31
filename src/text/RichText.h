@@ -59,6 +59,61 @@ namespace RichText
             return p + 2;
         return p + 1;
     }
+    // Bound undo history to avoid retaining unbounded copies of note text.
+    inline NoteView::TextSnapshot Capture(const Note &n)
+    {
+        NoteView::TextSnapshot s;
+        s.text = n.text; s.styles = n.richStyles; s.paragraphs = n.paragraphStyles;
+        s.anchor = n.anchor; s.caret = n.caret; s.typingStyle = n.typingStyle;
+        s.fontSize = n.fontSize; s.fontWeight = n.fontWeight;
+        s.fontDecoration = n.fontDecoration; s.fontIndex = n.fontIndex;
+        s.inkColor = n.inkColor; s.horizontalAlign = n.horizontalAlign;
+        s.verticalAlign = n.verticalAlign; s.imageBehindText = n.imageBehindText;
+        return s;
+    }
+    inline void Restore(Note &n, const NoteView::TextSnapshot &s)
+    {
+        n.text = s.text; n.richStyles = s.styles; n.paragraphStyles = s.paragraphs;
+        n.anchor = s.anchor; n.caret = s.caret; n.typingStyle = s.typingStyle;
+        n.fontSize = s.fontSize; n.fontWeight = s.fontWeight;
+        n.fontDecoration = s.fontDecoration; n.fontIndex = s.fontIndex;
+        n.inkColor = s.inkColor; n.horizontalAlign = s.horizontalAlign;
+        n.verticalAlign = s.verticalAlign; n.imageBehindText = s.imageBehindText; n.preferredCaretX.reset();
+        Sync(n); TouchNote(n);
+    }
+    inline void BreakTyping(Note &n) { n.typingSequence = false; }
+    inline void Remember(Note &n, bool typing = false)
+    {
+        const ULONGLONG now = GetTickCount64();
+        const bool merge = typing && n.typingSequence &&
+                           now >= n.lastTypingMillis && now - n.lastTypingMillis <= 750;
+        if (!merge || n.undoStack.empty())
+        {
+            if (n.undoStack.size() >= 64) n.undoStack.erase(n.undoStack.begin());
+            n.undoStack.push_back(Capture(n));
+        }
+        n.redoStack.clear();
+        n.typingSequence = typing;
+        n.lastTypingMillis = now;
+    }
+    inline bool Undo(Note &n)
+    {
+        if (n.undoStack.empty()) return false;
+        if (n.redoStack.size() >= 64) n.redoStack.erase(n.redoStack.begin());
+        n.redoStack.push_back(Capture(n));
+        auto snapshot = std::move(n.undoStack.back()); n.undoStack.pop_back();
+        Restore(n, snapshot); BreakTyping(n);
+        return true;
+    }
+    inline bool Redo(Note &n)
+    {
+        if (n.redoStack.empty()) return false;
+        if (n.undoStack.size() >= 64) n.undoStack.erase(n.undoStack.begin());
+        n.undoStack.push_back(Capture(n));
+        auto snapshot = std::move(n.redoStack.back()); n.redoStack.pop_back();
+        Restore(n, snapshot); BreakTyping(n);
+        return true;
+    }
     inline void Replace(Note &n, std::wstring value)
     {
         Sync(n);
@@ -72,6 +127,7 @@ namespace RichText
         }
         if (a == b && value.empty()) return;
         NoteStyle style = n.typingStyle && a == b ? *n.typingStyle : (a < b ? At(n, a) : (a ? At(n, a - 1) : Default(n)));
+        Remember(n, value.size() == 1 && a == b && value[0] != L'\n');
         n.preferredCaretX.reset();
         TouchNote(n);
         int align = AlignAt(n, a);
@@ -85,8 +141,21 @@ namespace RichText
     inline void Erase(Note &n, bool forward)
     {
         Sync(n);
+        // Select a deletion range before snapshotting, preserving the original caret.
         if (!HasSelection(n))
-            n.anchor = forward ? Next(n, n.caret) : Previous(n, n.caret);
+        {
+            const size_t original = n.caret;
+            const size_t other = forward ? Next(n, original) : Previous(n, original);
+            if (other == original) return;
+            // Replace snapshots must use the caret before deletion, not a
+            // synthetic selection created for the delete operation.
+            const auto before = Capture(n);
+            n.anchor = original;
+            n.caret = other;
+            Replace(n, L"");
+            if (!n.undoStack.empty()) n.undoStack.back() = before;
+            return;
+        }
         Replace(n, L"");
     }
     template <class T>
@@ -94,6 +163,7 @@ namespace RichText
     {
         Sync(n);
         auto [a, b] = Selection(n);
+        Remember(n);
         if (a == b)
         {
             a = 0;
@@ -143,6 +213,14 @@ namespace RichText
         auto current = HasSelection(n) ? Common(n, &NoteStyle::weight) : std::optional<int>(CaretStyle(n).weight);
         KeyboardStyle(n, &NoteStyle::weight, current && *current == 700 ? 400 : 700);
     }
+    inline void ToggleHighlight(Note &n, bool cycle)
+    {
+        auto current = HasSelection(n) ? Common(n, &NoteStyle::highlight)
+                                       : std::optional<uint32_t>(CaretStyle(n).highlight);
+        uint32_t color = current.value_or(0);
+        KeyboardStyle(n, &NoteStyle::highlight, cycle ? color % 5 + 1 : (color ? 0u : 1u));
+    }
+
     inline void CycleDecoration(Note &n)
     {
         auto current = HasSelection(n) ? Common(n, &NoteStyle::decoration) : std::optional<int>(CaretStyle(n).decoration);
@@ -170,11 +248,105 @@ namespace RichText
         }
         return out;
     }
+    constexpr wchar_t EmptyBox = L'\u2610', CheckedBox = L'\u2611';
+    inline bool IsBox(const Note &n, size_t i)
+    {
+        return i < n.text.size() && (i == 0 || n.text[i - 1] == L'\n') &&
+               (n.text[i] == EmptyBox || n.text[i] == CheckedBox);
+    }
+
+    inline void ToggleList(Note &n)
+    {
+        Sync(n);
+        auto [a, b] = Selection(n);
+        std::vector<size_t> starts;
+        size_t missing = 0;
+        for (auto p : Paragraphs(n))
+        {
+            if (a > p.end || (a == b ? a < p.start : b <= p.start))
+                continue;
+            if (a != b && n.text.find_first_not_of(L" \t\r", p.start) >= p.end)
+                continue; // Preserve blank separators in a selected checklist.
+            starts.push_back(p.start);
+            if (!IsBox(n, p.start))
+                ++missing;
+        }
+        if (n.text.size() + missing * 2 > MAX_NOTE_LENGTH)
+        {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+        if (starts.empty()) return;
+        Remember(n);
+        // Work backwards to keep the original paragraph positions valid.
+        for (auto it = starts.rbegin(); it != starts.rend(); ++it)
+        {
+            const size_t pos = *it;
+            const bool box = IsBox(n, pos);
+            if (missing && box)
+                continue;
+            const size_t length = box && (pos + 1 >= n.text.size() || n.text[pos + 1] != L' ') ? 1 : 2;
+            auto adjust = [&](size_t &index)
+            {
+                if (index >= pos)
+                    index = box ? std::max(index, pos + length) - length : index + 2;
+            };
+            adjust(n.anchor);
+            adjust(n.caret);
+            if (box)
+            {
+                n.text.erase(pos, length);
+                n.richStyles.erase(n.richStyles.begin() + pos, n.richStyles.begin() + pos + length);
+                n.paragraphStyles.erase(n.paragraphStyles.begin() + pos, n.paragraphStyles.begin() + pos + length);
+            }
+            else
+            {
+                auto style = At(n, pos);
+                style.highlight = 0;
+                style.decoration = 0;
+                const int alignment = AlignAt(n, pos);
+                n.text.insert(pos, L"\u2610 ");
+                n.richStyles.insert(n.richStyles.begin() + pos, 2, style);
+                n.paragraphStyles.insert(n.paragraphStyles.begin() + pos, 2, alignment);
+            }
+        }
+        ResetCaretIntent(n);
+        TouchNote(n);
+    }
+
+    inline void CheckBox(Note &n, size_t pos)
+    {
+        if (!IsBox(n, pos)) return;
+        Remember(n);
+        n.text[pos] = n.text[pos] == EmptyBox ? CheckedBox : EmptyBox;
+        TouchNote(n);
+    }
+
+    inline void NewLine(Note &n)
+    {
+        auto [a, b] = Selection(n);
+        if (a == b)
+            for (auto p : Paragraphs(n))
+                if (a > p.start && a <= p.end && IsBox(n, p.start))
+                {
+                    if (a == p.end && (a == p.start + 1 ||
+                        (a == p.start + 2 && n.text[p.start + 1] == L' ')))
+                        ToggleList(n);
+                    else if (n.text.size() + 3 <= MAX_NOTE_LENGTH)
+                        Replace(n, L"\n\u2610 ");
+                    else
+                        MessageBeep(MB_ICONWARNING);
+                    return;
+                }
+        Replace(n, L"\n");
+    }
+
     inline bool Affected(const ParagraphRange &p, size_t a, size_t b) { return a == b || (a < p.end + (p.newline ? 1 : 0) && b > p.start); }
     inline void SetAlignment(Note &n, int value)
     {
         Sync(n);
         auto [a, b] = Selection(n);
+        Remember(n);
         TouchNote(n);
         n.preferredCaretX.reset();
         if (a == b)
@@ -206,7 +378,6 @@ namespace RichText
     inline RECT TextRect(const Note &n)
     {
         RECT r{MARGIN + 18, MARGIN + 22, n.width - MARGIN - 18, n.height - MARGIN - 18};
-        if (!n.imageFile.empty()) r.bottom = n.height / 2 - 4;
         return r;
     }
     struct Paragraph
@@ -214,6 +385,7 @@ namespace RichText
         ParagraphRange range;
         ComPtr<IDWriteTextLayout> layout;
         float y = 0, height = 0;
+        unsigned taskCount = 0, completed = 0;
     };
     struct Layout
     {
@@ -228,6 +400,8 @@ namespace RichText
         result.rect = TextRect(n);
         float w = static_cast<float>(result.rect.right - result.rect.left);
         float total = 0;
+        size_t groupStart = 0;
+        bool inGroup = false;
         for (auto p : Paragraphs(n))
         {
             NoteStyle base = p.start < p.end ? At(n, p.start) : Default(n);
@@ -240,6 +414,15 @@ namespace RichText
             format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             Paragraph item;
             item.range = p;
+            const bool task = IsBox(n, p.start);
+            if (task && !inGroup) { total += 22.f; groupStart = result.paragraphs.size(); }
+            inGroup = task;
+            if (task)
+            {
+                auto &group = groupStart == result.paragraphs.size() ? item : result.paragraphs[groupStart];
+                ++group.taskCount;
+                if (n.text[p.start] == CheckedBox) ++group.completed;
+            }
             item.y = total;
             if (FAILED(writer->CreateTextLayout(n.text.c_str() + p.start, static_cast<UINT32>(p.end - p.start), format.Get(), w, 100000.f, item.layout.GetAddressOf())))
                 return false;
@@ -256,6 +439,12 @@ namespace RichText
                 item.layout->SetUnderline(s.decoration == 1, range);
                 item.layout->SetStrikethrough(s.decoration == 2, range);
                 i = j;
+            }
+            if (IsBox(n, p.start))
+            {
+                item.layout->SetFontFamilyName(L"Segoe UI Symbol", {0, 1});
+                if (n.text[p.start] == CheckedBox && p.end > p.start + 1)
+                    item.layout->SetStrikethrough(TRUE, {1, static_cast<UINT32>(p.end-p.start-1)});
             }
             DWRITE_TEXT_METRICS m{};
             if (FAILED(item.layout->GetMetrics(&m)))
@@ -361,22 +550,39 @@ namespace RichText
         target->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(l.rect.left), static_cast<float>(l.rect.top), static_cast<float>(l.rect.right), static_cast<float>(l.rect.bottom)), D2D1_ANTIALIAS_MODE_ALIASED);
         auto [a, b] = Selection(n);
         bool show = n.editing || g_formatTarget == &n;
+        for (const auto &group : l.paragraphs)
+        {
+            const unsigned taskCount = group.taskCount, completed = group.completed;
+            if (!taskCount) continue;
+            const float progressY = group.y - 22.f;
+            const uint32_t progressColor = std::min<uint32_t>(At(n,group.range.start).highlight,5u);
+            const float x = float(l.rect.left), y = l.rect.top + l.offset + progressY + 9.f;
+            const float right = float(l.rect.right);
+            const float end = std::max(x, right - 64.f);
+            constexpr UINT32 progressColors[] = {0xD45B26,0x42966B,0xD45D83,0x8464BD,0xC69A20,0x438BC4};
+            ComPtr<ID2D1SolidColorBrush> track, progress;
+            if (SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0x777777, .22f), track.GetAddressOf())) &&
+                SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(progressColors[progressColor]), progress.GetAddressOf())))
+            {
+                target->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, end, y + 4.f), 2.f, 2.f), track.Get());
+                if (completed)
+                    target->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + (end-x)*completed/taskCount, y+4.f), 2.f, 2.f), progress.Get());
+            }
+            ComPtr<IDWriteTextFormat> countFormat;
+            if (SUCCEEDED(writer->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.f, L"en-US", countFormat.GetAddressOf())))
+            {
+                auto label = std::to_wstring(completed) + L" of " + std::to_wstring(taskCount);
+                countFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                target->DrawText(label.c_str(), static_cast<UINT32>(label.size()), countFormat.Get(),
+                    D2D1::RectF(end, y-5.f, right, y+12.f), normal.Get());
+            }
+        }
+
         for (auto &p : l.paragraphs)
         {
             float x = static_cast<float>(l.rect.left), y = l.rect.top + l.offset + p.y;
-            for (size_t i = p.range.start; i < p.range.end;)
-            {
-                auto s = At(n, i);
-                size_t j = i + 1;
-                while (j < p.range.end && At(n, j) == s)
-                    ++j;
-                ComPtr<ID2D1SolidColorBrush> brush;
-                if (SUCCEEDED(target->CreateSolidColorBrush(Color(s.ink), brush.GetAddressOf())))
-                    p.layout->SetDrawingEffect(brush.Get(), {static_cast<UINT32>(i - p.range.start), static_cast<UINT32>(j - i)});
-                i = j;
-            }
-            size_t first = std::max(a, p.range.start), last = std::min(b, p.range.end);
-            if (show && first < last)
+            auto fillRange = [&](size_t first, size_t last, ID2D1Brush *brush)
             {
                 UINT32 count = 0;
                 UINT32 start = static_cast<UINT32>(first - p.range.start), len = static_cast<UINT32>(last - first);
@@ -386,10 +592,61 @@ namespace RichText
                     std::vector<DWRITE_HIT_TEST_METRICS> m(count);
                     if (SUCCEEDED(p.layout->HitTestTextRange(start, len, x, y, m.data(), count, &count)))
                         for (UINT32 k = 0; k < count; ++k)
-                            target->FillRectangle(D2D1::RectF(m[k].left, m[k].top, m[k].left + m[k].width, m[k].top + m[k].height), selection.Get());
+                            target->FillRectangle(D2D1::RectF(m[k].left, m[k].top, m[k].left + m[k].width, m[k].top + m[k].height), brush);
+                }
+            };
+            for (size_t i = p.range.start; i < p.range.end;)
+            {
+                auto s = At(n, i);
+                size_t j = i + 1;
+                while (j < p.range.end && At(n, j) == s)
+                    ++j;
+                if (s.highlight && !IsBox(n, i))
+                {
+                    constexpr UINT32 colors[] = {0, 0xA9DDB5, 0xFFB4C8, 0xCBB8EF, 0xFFE66D, 0xA8D5F7};
+                    ComPtr<ID2D1SolidColorBrush> marker;
+                    if (SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(colors[std::min<uint32_t>(s.highlight, 5u)], .78f), marker.GetAddressOf())))
+                        fillRange(i, j, marker.Get());
+                }
+                ComPtr<ID2D1SolidColorBrush> brush;
+                if (SUCCEEDED(target->CreateSolidColorBrush(Color(s.ink), brush.GetAddressOf())))
+                    p.layout->SetDrawingEffect(brush.Get(), {static_cast<UINT32>(i - p.range.start), static_cast<UINT32>(j - i)});
+                i = j;
+            }
+            size_t first = std::max(a, p.range.start), last = std::min(b, p.range.end);
+            if (show && first < last)
+                fillRange(first, last, selection.Get());
+            ComPtr<ID2D1SolidColorBrush> muted, transparent, boxBrush, tickBrush;
+            const bool task = IsBox(n, p.range.start);
+            const bool checked = task && n.text[p.range.start] == CheckedBox;
+            if (checked && p.range.end > p.range.start + 1 &&
+                SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0x888888), muted.GetAddressOf())))
+                p.layout->SetDrawingEffect(muted.Get(), {1, static_cast<UINT32>(p.range.end-p.range.start-1)});
+            constexpr UINT32 checkColors[] = {0xD45B26, 0x42966B, 0xD45D83, 0x8464BD, 0xC69A20, 0x438BC4};
+            const bool customBox = task &&
+                SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0.f,0.f,0.f,0.f), transparent.GetAddressOf())) &&
+                SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(checkColors[std::min<uint32_t>(At(n,p.range.start).highlight,5u)]), boxBrush.GetAddressOf())) &&
+                SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), tickBrush.GetAddressOf()));
+            if (customBox) p.layout->SetDrawingEffect(transparent.Get(), {0,1});
+            target->DrawTextLayout(D2D1::Point2F(x, y), p.layout.Get(), normal.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (customBox)
+            {
+                float bx=0, by=0; DWRITE_HIT_TEST_METRICS bm{};
+                if (SUCCEEDED(p.layout->HitTestTextPosition(0,FALSE,&bx,&by,&bm)))
+                {
+                    const float size = std::max(4.f,std::min(bm.width-2.f,bm.height*.72f));
+                    bx += x + (bm.width-size)*.5f; by += y + (bm.height-size)*.5f;
+                    auto rect = D2D1::RoundedRect(D2D1::RectF(bx,by,bx+size,by+size),2.f,2.f);
+                    if (checked)
+                    {
+                        target->FillRoundedRectangle(rect,boxBrush.Get());
+                        target->DrawLine(D2D1::Point2F(bx+size*.23f,by+size*.51f),D2D1::Point2F(bx+size*.43f,by+size*.71f),tickBrush.Get(),1.5f);
+                        target->DrawLine(D2D1::Point2F(bx+size*.43f,by+size*.71f),D2D1::Point2F(bx+size*.78f,by+size*.29f),tickBrush.Get(),1.5f);
+                    }
+                    else target->DrawRoundedRectangle(rect,boxBrush.Get(),1.f);
                 }
             }
-            target->DrawTextLayout(D2D1::Point2F(x, y), p.layout.Get(), normal.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
             if (n.editing && a == b && a >= p.range.start && a <= p.range.end)
             {
                 float cx = 0, cy = 0;
@@ -419,7 +676,7 @@ namespace RichText
             paintTarget.Reset(); // Recreate after device loss or any other failure.
         return drawn;
     }
-    inline size_t Hit(const Note &n, POINT screen)
+    inline size_t Hit(const Note &n, POINT screen, bool *box = nullptr)
     {
         Layout l;
         if (!MakeLayout(n, l))
@@ -432,6 +689,9 @@ namespace RichText
         const double projectedY = -s * dx + c * dy + (n.height - 1) * .5;
         const double textureY = PaperBending::UnprojectY(projectedY, n.height, MARGIN, n.bending);
         float y = static_cast<float>(textureY - l.rect.top - l.offset);
+        if (box && (textureY < l.rect.top || textureY >= l.rect.bottom ||
+                    x < 0 || x >= l.rect.right - l.rect.left))
+            box = nullptr;
         if (y < 0)
             return 0;
         for (auto &p : l.paragraphs)
@@ -443,7 +703,14 @@ namespace RichText
             BOOL trailing = FALSE, inside = FALSE;
             DWRITE_HIT_TEST_METRICS m{};
             if (SUCCEEDED(p.layout->HitTestPoint(x, y - p.y, &trailing, &inside, &m)))
+            {
+                if (box && inside && m.textPosition == 0 && IsBox(n, p.range.start))
+                {
+                    *box = true;
+                    return p.range.start;
+                }
                 return std::min(p.range.end, p.range.start + m.textPosition + (trailing ? m.length : 0));
+            }
             return p.range.end;
         }
         return n.text.size();

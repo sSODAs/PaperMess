@@ -26,6 +26,37 @@ namespace AcrylicMenu
         }
         return items;
     }
+    // Windows outline symbols; keep command IDs and menu state independent.
+    inline wchar_t IconFor(const Item &item)
+    {
+        const auto &s=item.text;
+        if(s==L"Replace Image...") return 0xEB9F;
+        if(s==L"Reset Placement" || s==L"Refresh") return 0xE72C;
+        if(s==L"Bring to front") return 0xE74A;
+        if(s==L"Send to back") return 0xE74B;
+        if(s==L"Remove Image" || s==L"Delete note" || s==L"Delete folder") return 0xE74D;
+        if(s==L"Store note") return 0xE7B8;
+        if(s==L"Show note" || s==L"Show all notes") return 0xE890;
+        if(s==L"Hide all notes") return 0xED1A;
+        if(s==L"Move to") return 0xE8DE;
+        if(s==L"Float above apps") return 0xE718;
+        if(s==L"Attach to desktop") return 0xE7F4;
+        if(s==L"Rename note" || s==L"Rename folder") return 0xE8AC;
+        if(s==L"Duplicate") return 0xE8C8;
+        if(s==L"New note" || s==L"New note in folder") return 0xE7C3;
+        if(s==L"New folder") return 0xE8F4;
+        if(s==L"Sort by") return 0xE8CB;
+        if(s==L"Name") return 0xE8D2;
+        if(s==L"Date modified") return 0xE787;
+        if(s==L"Type") return 0xE8A5;
+        if(s==L"Size") return 0xE740;
+        if(s==L"Color") return 0xE790;
+        if(s==L"Ascending") return 0xE74A;
+        if(s==L"Descending") return 0xE74B;
+        if(item.id>=3200 && item.id<3400)
+            return item.id==3200 ? 0xE8A5 : 0xE8B7; // Unfiled document / folder
+        return 0xE8D2; // font choices and future commands
+    }
     constexpr int Pad=6, Row=32, Sep=9, ScrollBand=14;
     inline int Height(const Item &i){return i.separator?Sep:Row;}
     struct Popup
@@ -80,11 +111,29 @@ namespace AcrylicMenu
                 if(i==selected)
                     Round(g,float(Pad),float(y),float(width-2*Pad),float(Row),6,0xE5E5E5);
                 const DWORD color=item.disabled?0x999999:0x242424;
-                Label(g,item.text,32,y,width-64,Row,14,color);
+                Label(g,item.text,38,y,width-76,Row,14,color);
                 Pen pen(C(color),1.45f);pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+                FontFamily symbols(L"Segoe MDL2 Assets");
+                Font glyphFont(&symbols,16.f,FontStyleRegular,UnitPixel);
+                SolidBrush ink(C(color));
+                StringFormat centered;
+                centered.SetAlignment(StringAlignmentCenter);
+                centered.SetLineAlignment(StringAlignmentCenter);
+                const wchar_t glyph=IconFor(item);
+                if(item.id>3200 && item.id<3400)
+                {
+                    const int cy=y+8;
+                    Point outline[]={{14,cy+2},{20,cy+2},{23,cy+5},{30,cy+5},{30,cy+16},{14,cy+16},{14,cy+2}};
+                    g.DrawLines(&pen,outline,7);
+                }
+                else if(symbols.GetLastStatus()==Ok && glyphFont.GetLastStatus()==Ok)
+                    g.DrawString(&glyph,1,&glyphFont,RectF(10.f,float(y),24.f,float(Row)),&centered,&ink);
+                else
+                    g.DrawRectangle(&pen,16,y+10,12,12);
                 if(item.checked)
                 {
-                    g.DrawLine(&pen,14,y+16,18,y+20);g.DrawLine(&pen,18,y+20,25,y+12);
+                    const int x=width-(item.child?36:22);
+                    g.DrawLine(&pen,x-5,y+16,x-1,y+20);g.DrawLine(&pen,x-1,y+20,x+6,y+12);
                 }
                 if(item.child)
                 {
@@ -171,7 +220,7 @@ namespace AcrylicMenu
                 HFONT font=CreateFontW(-14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                                        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
                 HGDIOBJ old=font?SelectObject(dc,font):nullptr;
-                for(const auto &item:items){SIZE size{};GetTextExtentPoint32W(dc,item.text.c_str(),int(item.text.size()),&size);width=std::max(width,int(size.cx)+68);}
+                for(const auto &item:items){SIZE size{};GetTextExtentPoint32W(dc,item.text.c_str(),int(item.text.size()),&size);width=std::max(width,int(size.cx)+80);}
                 if(font){if(old&&old!=HGDI_ERROR)SelectObject(dc,old);DeleteObject(font);}ReleaseDC(owner,dc);
             }
             width=std::clamp(width,160,std::max(160,std::min(340,int(work.right-work.left))));

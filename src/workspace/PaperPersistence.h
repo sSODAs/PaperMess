@@ -15,7 +15,8 @@ namespace PaperPersistence
     constexpr size_t MAX_FILE = 64u * 1024u * 1024u;
     struct Style
     {
-        uint32_t size = 16, face = 0, ink = 0, weight = 600, decoration = 0;
+        uint32_t size = 16, face = 0, ink = 0, weight = 400, decoration = 0;
+        uint32_t highlight = 0;
         bool operator==(const Style &) const = default;
     };
     struct Record
@@ -32,6 +33,7 @@ namespace PaperPersistence
         std::u16string text;
         std::u16string imageFile;
         ImageGeometry::Transform imageTransform;
+        bool imageBehindText = false;
         std::vector<Style> styles;
         std::vector<uint32_t> paragraphs;
         bool operator==(const Record &) const = default;
@@ -76,7 +78,7 @@ namespace PaperPersistence
             h = (h ^ p[i]) * 16777619u;
         return h;
     }
-    inline bool ValidStyle(const Style &s) { return s.size >= 12 && s.size <= 48 && s.face < 6 && s.ink <= 0xFFFFFFu && s.decoration <= 2 && (s.weight == 300 || s.weight == 400 || s.weight == 600 || s.weight == 700); }
+    inline bool ValidStyle(const Style &s) { return s.size >= 12 && s.size <= 48 && s.face < 6 && s.ink <= 0xFFFFFFu && s.decoration <= 2 && s.highlight <= 5 && (s.weight == 300 || s.weight == 400 || s.weight == 600 || s.weight == 700); }
     inline bool ValidTitle(const std::u16string &title)
     {
         if (title.size() > MAX_TITLE)
@@ -115,7 +117,13 @@ namespace PaperPersistence
         if (ws.size() > MAX_NOTES || !ValidFolders(ws.folders))
             return false;
         Bytes b{'P', 'M', 'S', 'W'};
-        Put32(b, 8);
+        // Keep writing v8 until a highlight needs the extended style flags.
+        const bool highlights = std::any_of(ws.begin(), ws.end(), [](const Record &r) {
+            return r.base.highlight || std::any_of(r.styles.begin(), r.styles.end(),
+                [](const Style &s) { return s.highlight != 0; });
+        });
+        const bool layers = std::any_of(ws.begin(), ws.end(), [](const Record &r) { return r.imageBehindText; });
+        Put32(b, layers ? 10 : highlights ? 9 : 8);
         Put32(b, uint32_t(ws.size()));
         Put32(b, uint32_t(ws.folders.size()));
         for (const auto &f : ws.folders)
@@ -128,7 +136,7 @@ namespace PaperPersistence
             }
         }
         auto style = [&](const Style &s)
-        {Put32(b,s.size);Put32(b,s.face);Put32(b,s.ink);Put32(b,s.weight);Put32(b,s.decoration); };
+        {Put32(b,s.size);Put32(b,s.face);Put32(b,s.ink);Put32(b,s.weight);Put32(b,s.decoration | (s.highlight << 8)); };
         for (auto &r : ws)
         {
             if (!Valid(r) || r.folder >= ws.folders.size())
@@ -173,6 +181,7 @@ namespace PaperPersistence
             Put32(b,std::bit_cast<uint32_t>(r.imageTransform.y));
             Put32(b,std::bit_cast<uint32_t>(r.imageTransform.width));
             Put32(b,std::bit_cast<uint32_t>(r.imageTransform.height));
+            if (layers) Put32(b, r.imageBehindText ? 1u : 0u);
         }
         if (b.size() + 4 > MAX_FILE)
             return false;
@@ -208,6 +217,11 @@ namespace PaperPersistence
                 s.weight = U32();
             if (version >= 6)
                 s.decoration = U32();
+            if (version >= 9)
+            {
+                s.highlight = s.decoration >> 8;
+                s.decoration &= 255;
+            }
             return s;
         }
     };
@@ -220,7 +234,7 @@ namespace PaperPersistence
             return false;
         Reader rd{b, 4, b.size() - 4};
         const auto version = rd.U32();
-        if (version < 1 || version > 8)
+        if (version < 1 || version > 10)
             return false;
         auto count = rd.U32();
         if (count > MAX_NOTES)
@@ -313,6 +327,11 @@ namespace PaperPersistence
                 r.imageTransform.y=std::bit_cast<float>(rd.U32());
                 r.imageTransform.width=std::bit_cast<float>(rd.U32());
                 r.imageTransform.height=std::bit_cast<float>(rd.U32());
+            }
+            if (version >= 10) {
+                const auto layer = rd.U32();
+                if (layer > 1) return false;
+                r.imageBehindText = layer != 0;
             }
             if (!rd.ok || !Valid(r))
                 return false;

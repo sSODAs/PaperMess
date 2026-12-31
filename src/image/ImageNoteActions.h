@@ -1,5 +1,6 @@
 #pragma once
 #include "image/ImageInteraction.h"
+#include "text/RichText.h"
 #include <commdlg.h>
 #include "ui/AcrylicMenu.h"
 
@@ -26,7 +27,7 @@ namespace PaperImage
         const auto filename = path.filename().wstring();
         const bool replace=!n.imageFile.empty();
         n.imageFile = filename;
-        if (!replace) n.imageTransform={};
+        if (!replace) { n.imageTransform={}; n.imageBehindText=false; }
         n.imagePreview = std::move(image);
         n.imagePreviewResolution = resolution;
     }
@@ -104,6 +105,9 @@ namespace PaperImage
         AppendMenuW(menu, MF_STRING, 1, L"Replace Image...");
         AppendMenuW(menu, MF_STRING, 2, L"Reset Placement");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (!n.imageBehindText ? MF_CHECKED : 0), 4, L"Bring to front");
+        AppendMenuW(menu, MF_STRING | (n.imageBehindText ? MF_CHECKED : 0), 5, L"Send to back");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 3, L"Remove Image");
         const bool selected = n.imageEditing;
         Note *target = &n;
@@ -115,6 +119,13 @@ namespace PaperImage
         case 1: PickFile(*target); break;
         case 2: ResetImagePlacement(*target); break;
         case 3: Remove(*target); return;
+        case 4: case 5:
+            if (target->imageBehindText != (choice == 5)) {
+                RichText::Remember(*target);
+                target->imageBehindText = choice == 5;
+                Changed(*target);
+            }
+            break;
         default: break;
         }
         // Native dialog/focus changes may deselect the image. Preserve an

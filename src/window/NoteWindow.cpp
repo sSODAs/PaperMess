@@ -1,4 +1,4 @@
-#include "app/AppContext.h"
+﻿#include "app/AppContext.h"
 #include "ui/ModernPanel.h"
 #include "render/NoteRenderer.h"
 #include "render/SharedGpuRenderer.h"
@@ -252,11 +252,31 @@ LRESULT CALLBACK NoteProc(
             PaperImage::BeginImageGesture(*note, p);
             return 0;
         }
+        if (!(wParam & (MK_CONTROL | MK_SHIFT)) &&
+            note->text.find_first_of(L"\u2610\u2611") != std::wstring::npos)
+        {
+            POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            bool box = false;
+            if (ClientToScreen(hwnd, &p))
+            {
+                const auto pos = RichText::Hit(*note, p, &box);
+                if (box)
+                {
+                    if (g_activeEditor && g_activeEditor != note)
+                        EndInlineEdit(*g_activeEditor);
+                    BringNoteToFront(*note);
+                    RichText::CheckBox(*note, pos);
+                    RenderAndSync(*note);
+                    return 0;
+                }
+            }
+        }
         if (note->editing)
         {
             POINT p{};
             GetCursorPos(&p);
             RichText::ResetCaretIntent(*note);
+            RichText::BreakTyping(*note);
             size_t hit = RichText::Hit(*note, p);
             if (!(wParam & MK_SHIFT))
                 note->anchor = hit;
@@ -528,11 +548,25 @@ LRESULT CALLBACK NoteProc(
             EndInlineEdit(*note);
             return 0;
         }
-        if (ctrl && !alt && (wParam == 'B' || wParam == 'U'))
+        if (ctrl && !alt && (wParam == 'Z' || wParam == 'Y'))
         {
             if (!(lParam & (1LL << 30)))
             {
-                if (wParam == 'B')
+                const bool redo = wParam == 'Y' || (wParam == 'Z' && shift);
+                const bool changed = redo ? RichText::Redo(*note) : RichText::Undo(*note);
+                if (changed) RenderAndSync(*note);
+            }
+            return 0;
+        }
+        if (ctrl && !alt && (wParam == 'B'  || wParam == 'U' || wParam == 'H' || (shift && wParam == 'L')))
+        {
+            if (!(lParam & (1LL << 30)))
+            {
+                if (wParam == 'H')
+                    RichText::ToggleHighlight(*note, shift);
+                else if (wParam == 'L')
+                    RichText::ToggleList(*note);
+                else if (wParam == 'B')
                     RichText::ToggleBold(*note);
                 else
                     RichText::CycleDecoration(*note);
@@ -542,6 +576,7 @@ LRESULT CALLBACK NoteProc(
         }
         if (wParam == VK_UP || wParam == VK_DOWN)
         {
+            RichText::BreakTyping(*note);
             note->typingStyle.reset();
             const size_t next = RichText::VerticalCaret(*note, wParam == VK_UP ? -1 : 1);
             note->caret = next;
@@ -581,12 +616,14 @@ LRESULT CALLBACK NoteProc(
         }
         if (wParam == VK_DELETE)
         {
+            RichText::BreakTyping(*note);
             RichText::Erase(*note, true);
             RenderAndSync(*note);
             return 0;
         }
         if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_HOME || wParam == VK_END)
         {
+            RichText::BreakTyping(*note);
             RichText::ResetCaretIntent(*note);
             auto [a, b] = RichText::Selection(*note);
             size_t next = note->caret;
@@ -617,17 +654,25 @@ LRESULT CALLBACK NoteProc(
         if (!note->editing)
             return 0;
 
+        // Ctrl combinations must not insert control characters into note text.
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && wParam != 8)
+            return 0;
         switch (wParam)
         {
         case 8:
-            DeleteLastCharacter(*note);
+            // TranslateMessage also delivers Ctrl+H as a backspace.
+            if (!(GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_BACK) & 0x8000))
+                DeleteLastCharacter(*note);
             break;
 
         case 13:
-            InsertNoteText(*note, L"\n");
+            RichText::BreakTyping(*note);
+            RichText::NewLine(*note);
+            RenderAndSync(*note);
             break;
 
         case 9:
+            RichText::BreakTyping(*note);
             InsertNoteText(*note, L"    ");
             break;
 

@@ -29,6 +29,8 @@ inline int RunImageTransformTest()
     Bytes legacy=bytes;legacy.resize(legacy.size()-20);legacy[4]=7;
     Put32(legacy,Hash(legacy.data(),legacy.size()));
     if(!Decode(legacy,decoded)||!decoded[0].imageTransform.Automatic()||decoded[0].imageFile!=rec.imageFile) return 16;
+    ws[0].imageBehindText=true;
+    if(!Encode(ws,bytes)||!Decode(bytes,decoded)||decoded[0]!=ws[0]) return 18;
     ws[0].imageTransform.x=std::numeric_limits<float>::quiet_NaN();
     if(Encode(ws,bytes)) return 17;
     return 0;

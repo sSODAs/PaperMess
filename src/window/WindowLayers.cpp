@@ -79,7 +79,12 @@ namespace DesktopLayers
         return lstrcmpW(cls, L"Progman") == 0 ||
                (lstrcmpW(cls, L"WorkerW") == 0 && FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr));
     }
-    inline bool Busy(const Note &n) { return n.dragging || n.rotating || n.resizing || n.editing || n.bendingClock != 0; }
+    // A released note can keep bending while another note is clicked.
+    // Include it in the same Z-order pass or it can stay topmost above the new selection.
+    inline bool Interacting(const Note &n)
+    {
+        return n.dragging || n.rotating || n.resizing || n.editing;
+    }
     void Apply()
     {
         queued = false;
@@ -91,7 +96,7 @@ namespace DesktopLayers
         for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT))
         {
             for (auto &n : g_notes)
-                if (n->hwnd == h && !n->floating && !n->targetWindow && !Busy(*n) && IsWindowVisible(h))
+                if (n->hwnd == h && !n->floating && !n->targetWindow && !Interacting(*n) && IsWindowVisible(h))
                 {
                     desktop.push_back(n.get());
                     break;
@@ -429,7 +434,7 @@ namespace WindowAttachments
                 }
                 continue;
             }
-            if (DesktopLayers::Busy(n))
+            if (DesktopLayers::Interacting(n))
                 continue;
             if (!n.hwnd)
             {
@@ -449,7 +454,9 @@ namespace WindowAttachments
             if (!GetWindowRect(n.hwnd, &bounds))
                 continue;
             const int x = p.x - (bounds.right - bounds.left) / 2, y = p.y - (bounds.bottom - bounds.top) / 2;
-            if (bounds.left != x || bounds.top != y)
+            // Defer host-relative movement during settling, but keep the pair
+            // in its host's stacking order even if no other note is stationary.
+            if (!n.bendingClock && (bounds.left != x || bounds.top != y))
                 SetWindowPos(n.hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             if (std::find(targets.begin(), targets.end(), n.targetWindow) == targets.end())
                 targets.push_back(n.targetWindow);
@@ -480,7 +487,7 @@ namespace WindowAttachments
             // Preserve current note stacking (front to back).
             for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT))
                 for (auto &n : g_notes)
-                    if (n->hwnd == h && n->targetWindow == target && IsWindowVisible(h) && !DesktopLayers::Busy(*n))
+                    if (n->hwnd == h && n->targetWindow == target && IsWindowVisible(h) && !DesktopLayers::Interacting(*n))
                     {
                         group.push_back(n.get());
                         break;

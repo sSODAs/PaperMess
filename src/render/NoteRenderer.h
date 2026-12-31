@@ -13,6 +13,7 @@ struct PaperTextureKey
     unsigned imageResolution = 0;
     ImageGeometry::Transform imageTransform;
     bool imageEditing = false;
+    bool imageBehindText = false;
     bool operator==(const PaperTextureKey &) const = default;
 };
 inline PaperRenderCache::TextureCache<PaperTextureKey, 8> g_textureCache;

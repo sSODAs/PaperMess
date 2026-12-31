@@ -13,7 +13,7 @@ namespace ModernPanel
     using namespace Gdiplus;
 
     inline constexpr int W = 392;
-    inline constexpr int H = 650;
+    inline constexpr int H = 740;
     inline constexpr int CornerRadius = 16;
 
     inline void ApplyPanelRegion(HWND hwnd)
@@ -39,6 +39,8 @@ namespace ModernPanel
     inline constexpr DWORD Selected = 0xE9E9E9;
     inline constexpr DWORD Danger = 0xB94D4D;
 
+    inline constexpr DWORD Highlights[] = {0xA9DDB5, 0xFFB4C8, 0xCBB8EF, 0xFFE66D, 0xA8D5F7};
+
     inline constexpr DWORD Inks[] = {
         0x181814,
         0xB74444,
@@ -50,8 +52,7 @@ namespace ModernPanel
     {
         Close = 1,
         Done,
-        Reset,
-        Remove,
+        Remove = 4,
         AddImage,
 
         FontField = 10,
@@ -61,7 +62,10 @@ namespace ModernPanel
         WeightBase = 20,
         DecorUnderline = 24,
         DecorStrike = 25,
+        TaskChecklist = 26,
+        TaskColorBase = 30,
 
+        HighlightBase = 90,
         PaperBase = 100,
         InkBase = 110,
         HorizontalBase = 120,
@@ -506,38 +510,84 @@ namespace ModernPanel
 
         Line(g, 322);
 
+        // Marker colors apply to the selected range, or to the next typed text.
+        Label(g, L"Highlight", 24, 329, 104, 28, 14, Text);
+        const auto mark = RichText::HasSelection(n)
+            ? RichText::Common(n, &NoteStyle::highlight)
+            : std::optional<uint32_t>(RichText::CaretStyle(n).highlight);
+        constexpr int order[] = {4, 2, 1, 5, 3, 0};
+        for (int i = 0; i < 6; ++i)
+        {
+            const int color = order[i], id = HighlightBase + color;
+            const int x = 134 + i * 39, y = 331;
+            const bool active = mark && *mark == uint32_t(color);
+            Round(g, x, y, 29, 25, 6,
+                  color ? Highlights[color - 1] : White,
+                  active ? Text : hover == id ? 0x888888 : Border);
+            if (!color)
+            {
+                Pen slash(C(Muted), 1.5f);
+                slash.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+                g.DrawLine(&slash, x + 7, y + 19, x + 22, y + 6);
+            }
+            Add(id, x - 3, y - 3, 35, 31);
+        }
+        Line(g, 371);
+
         // Alignment groups
 
-        Label(g, L"Alignment",
-              24, 332, 200, 24, 14, Text);
+        Label(g, L"Task box",
+              24, 386, 90, 24, 14, Text);
 
         int a = RichText::CommonAlignment(n);
 
         for (int i = 0; i < 4; ++i)
         {
             AlignIcon(g, HorizontalBase + i,
-                      24 + i * 43, 364,
+                      24 + i * 43, 434,
                       i, false, a == i);
         }
 
         {
             Pen p(C(0xE2E2E2), 1.f);
-            g.DrawLine(&p, 216, 368, 216, 396);
+            g.DrawLine(&p, 216, 438, 216, 466);
         }
 
         for (int i = 0; i < 3; ++i)
         {
             AlignIcon(g, VerticalBase + i,
-                      238 + i * 45, 364,
+                      238 + i * 45, 434,
                       i, true, n.verticalAlign == i);
         }
 
-        Line(g, 412);
+        // Checklist tool in the formatting toolbar.
+        const int tx = 116, ty = 384;
+        Round(g, tx, ty, 40, 28, 6,
+              hover == TaskChecklist ? Hover : White, Border);
+        {
+            Pen pen(C(Text), 1.4f);
+            g.DrawRectangle(&pen, tx + 7, ty + 7, 13, 13);
+            g.DrawLine(&pen, tx + 10, ty + 13, tx + 13, ty + 16);
+            g.DrawLine(&pen, tx + 13, ty + 16, tx + 18, ty + 10);
+            g.DrawLine(&pen, tx + 24, ty + 10, tx + 33, ty + 10);
+            g.DrawLine(&pen, tx + 24, ty + 17, tx + 33, ty + 17);
+        }
+        Add(TaskChecklist, tx, ty, 40, 28);
+        constexpr UINT32 taskColors[] = {0xD45B26,0x42966B,0xD45D83,0x8464BD,0xC69A20,0x438BC4};
+        for (int i=0;i<6;++i)
+        {
+            const int cx=166+i*32, cy=388;
+            Round(g,cx,cy,23,20,4,taskColors[i],hover==TaskColorBase+i?Text:Border);
+            Add(TaskColorBase+i,cx,cy,23,20);
+        }
+
+
+        Line(g, 482);
 
         // Paper presets
 
         Label(g, L"Paper preset",
-              24, 431, 200, 24, 14, Text);
+              24, 501, 200, 24, 14, Text);
 
         const wchar_t *names[] = {
             L"Small", L"Standard", L"Large",
@@ -553,16 +603,16 @@ namespace ModernPanel
             PresetTile(g, PresetBase + i,
                        names[i],
                        24 + (i % 3) * 118,
-                       459 + (i / 3) * 51,
+                       529 + (i / 3) * 51,
                        shapeW[i], shapeH[i],
                        preset == i);
         }
 
-        Line(g, 576);
+        Line(g, 646);
 
         // Footer
 
-        constexpr int footerY = 592;
+        constexpr int footerY = 662;
 
         // Delete icon
 
@@ -590,29 +640,23 @@ namespace ModernPanel
 
         Add(Remove, 24, footerY, 36, 36);
 
-        if (n.imageFile.empty())
-            Button(g, AddImage, L"Add Image", 70, footerY, 126, 36, false, Text, White, 13);
-        else
+        // Image attachment icon, matching the delete button footprint.
+        const bool canAddImage = n.imageFile.empty();
+        Round(g, 70, footerY, 36, 36, 8,
+              canAddImage && hover == AddImage ? Hover : White);
         {
-            // One attachment per note for now. Replace/remove are image actions.
-            Round(g, 70, footerY, 126, 36, 8, White, Border);
-            Label(g, L"Add Image", 70, footerY, 126, 36, 13, Muted, true);
+            Pen p(C(canAddImage ? Text : Muted), 1.5f);
+            p.SetLineJoin(LineJoinRound);
+            const int x = 78, y = footerY + 9;
+            g.DrawRectangle(&p, x, y, 20, 18);
+            g.DrawEllipse(&p, x + 4, y + 3, 4, 4);
+            Point mountains[] = {{x + 2, y + 15}, {x + 8, y + 9},
+                                 {x + 12, y + 13}, {x + 16, y + 8},
+                                 {x + 19, y + 11}};
+            g.DrawLines(&p, mountains, 5);
         }
-
-        // Single Reset action
-
-        Round(g, 210, footerY, 70, 36, 6,
-              hover == Reset ? Hover : White);
-
-        Label(g, L"Reset",
-              210, footerY, 70, 36,
-              13, Muted, true);
-
-        Add(Reset, 210, footerY, 70, 36);
-
-        Button(g, Done, L"Done",
-               288, footerY, 80, 36,
-               false, White, Text, 14);
+        if (canAddImage)
+            Add(AddImage, 70, footerY, 36, 36);
 
         // Font family selection now uses the shared acrylic popup.
     }
@@ -768,6 +812,27 @@ inline void HandlePanelAction(Note &n, int id)
         return;
     }
 
+    if (id >= TaskColorBase && id < TaskColorBase + 6)
+    {
+        RichText::Sync(n);
+        auto [a,b] = RichText::Selection(n);
+        RichText::Remember(n);
+        for (auto p : RichText::Paragraphs(n))
+            if (RichText::IsBox(n,p.start) &&
+                (a==b ? (a>=p.start && a<=p.end) : (a<=p.end && b>p.start)))
+                n.richStyles[p.start].highlight = static_cast<uint32_t>(id-TaskColorBase);
+        TouchNote(n);
+        RenderAndSync(n);
+        return;
+    }
+
+    if (id == TaskChecklist)
+    {
+        RichText::ToggleList(n);
+        RenderAndSync(n);
+        return;
+    }
+
     if (id == FontField)
     {
         editingSize = true;
@@ -778,7 +843,18 @@ inline void HandlePanelAction(Note &n, int id)
         return;
     }
 
-    if (id >= PaperBase && id < PaperBase + COLOR_COUNT)
+    if (id >= HighlightBase && id < HighlightBase + 6)
+    {
+        const uint32_t chosen = static_cast<uint32_t>(id - HighlightBase);
+        RichText::KeyboardStyle(n, &NoteStyle::highlight, chosen);
+        if (!RichText::HasSelection(n))
+        {
+            // Keep the chosen insertion style without repainting the entire note.
+            UpdateFormatPanelFromNote(n);
+            return;
+        }
+    }
+    else if (id >= PaperBase && id < PaperBase + COLOR_COUNT)
     {
         n.colorIndex = id - PaperBase;
         TouchNote(n);
@@ -851,24 +927,6 @@ inline void HandlePanelAction(Note &n, int id)
         auto current = RichText::Common(n, &NoteStyle::size);
         int value = current ? *current : n.fontSize;
         RichText::Apply(n, &NoteStyle::size, std::clamp(value + 1, 12, 48));
-    }
-    else if (id == Reset)
-    {
-        n.angle = 0.0;
-
-        ResetNoteFormatting(n);
-
-        // Reset rich-text formatting across the note.
-        n.richStyles.assign(
-            n.text.size(),
-            RichText::Default(n));
-
-        n.paragraphStyles.assign(
-            n.text.size() + 1,
-            n.horizontalAlign);
-
-        RenderAndSync(n);
-        return;
     }
 
     RenderAndSync(n);

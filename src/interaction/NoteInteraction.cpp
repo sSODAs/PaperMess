@@ -1,4 +1,4 @@
-#include "app/AppContext.h"
+﻿#include "app/AppContext.h"
 #include "text/RichText.h"
 PaperInteraction::Grip GripAt(const Note &note, POINT cursor)
 {
@@ -179,12 +179,14 @@ void InsertNoteText(Note &note, const std::wstring &value)
 {
     if (value.empty())
         return;
+    if (value.size() != 1) RichText::BreakTyping(note);
     RichText::Replace(note, value);
     RenderAndSync(note);
 }
 
 void DeleteLastCharacter(Note &note)
 {
+    RichText::BreakTyping(note);
     RichText::Erase(note, false);
     RenderAndSync(note);
 }
@@ -272,7 +274,7 @@ void SetNoteSize(Note &note, int width, int height)
 void ResetNoteFormatting(Note &note)
 {
     note.fontSize = 16;
-    note.fontWeight = 600;
+    note.fontWeight = 400;
     note.fontDecoration = 0;
     RichText::ResetCaretIntent(note);
     TouchNote(note);

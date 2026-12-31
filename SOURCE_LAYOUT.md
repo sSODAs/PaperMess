@@ -19,4 +19,8 @@ Captured motion uses a per-view mailbox. The UI-thread frame clock consumes the 
 
 Run diagnostics in a fresh working directory to preserve prior CSVs. Use `--benchmark-interaction` for scripted motion and resize, `--benchmark` for scheduler workloads, or set `PAPERMESS_MATRIX=1` with `--benchmark` for extra synthetic scenarios. Set `PAPERMESS_STRESS_100=1` for the 100-note variant of `--gpu-lifecycle-stress`. The default device follows the system selection. Use `PAPERMESS_GPU=minimum` or `high` for DXGI preference comparisons. Check the selected device in the local GPU log.
 
+For a 12-second five-note movement trace, set `PAPERMESS_FIVE=1` and run `--benchmark-interaction`. The FPS field counts aggregate note renders. Divide by five for the average rate per note. A scheduler batch commits after RenderNote returns, so its commit cost is outside the individual CPU render samples.
+
+Set `PAPERMESS_PROFILE_GPU=1` with `--gpu-render-test` to write `outputs/gpu_passes.csv` and compare retained dirty regions with full redraws. D3D11 timestamps bracket complete draw passes including setup and clears. The diagnostic runs offscreen without DirectComposition and waits for the queries only in the test process. Both flags are enabled by presence, so remove them from the environment to disable them.
+
 Generated `outputs/` are local benchmark data. Keep original results for comparison; do not put workspace files into git.
